@@ -37,6 +37,8 @@ interface AppointmentRow {
   client_email: string;
   notes: string;
   assigned_to: string;
+  created_by?: string | null;
+  is_personal?: boolean | null;
   customer_id?: string | null;
   company_id?: string | null;
   status?: string | null;
@@ -711,6 +713,74 @@ function buildCoworkerEmail(appt: AppointmentRow, profile: ProfileRow): { subjec
   return { subject, html, body: plainBody };
 }
 
+function buildPersonalEmail(appt: AppointmentRow, profile: ProfileRow): { subject: string; html: string; body: string } {
+  const company = appt.company_snapshot;
+  const logoUrl = getCompanyLogo(company?.name);
+  const eventTitle = (appt.client_name || "Personal Appointment").trim();
+  const subject = `Personal Reminder – ${eventTitle} on ${formatDate(appt.appointment_date)}`;
+
+  const plainBody = [
+    `Hi ${profile.full_name},`,
+    "",
+    `This is a reminder for your personal appointment "${eventTitle}" on ${formatDate(appt.appointment_date)} at ${formatTime(appt.start_time)}.`,
+    "",
+    `Category: ${appt.appointment_type}`,
+    `Date: ${formatDate(appt.appointment_date)}`,
+    `Time: ${formatTime(appt.start_time)} – ${formatTime(appt.end_time)}`,
+    appt.notes ? `Notes: ${appt.notes}` : "",
+    "",
+    "This is a private personal event visible only to you.",
+  ].filter(Boolean).join("\n");
+
+  const innerContent = `
+          <tr>
+            <td style="padding:28px 40px 4px;">
+              <p style="margin:0 0 6px;font-size:11px;font-weight:600;color:#0f766e;text-transform:uppercase;letter-spacing:0.1em;">Personal Reminder (Private)</p>
+              <h1 style="margin:0;font-size:20px;font-weight:700;color:#1e293b;line-height:1.3;">${escapeHtml(eventTitle)}</h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:0 40px 28px;">
+              <p style="margin:0;font-size:15px;color:#475569;line-height:1.6;">Hi <strong style="color:#1e293b;">${escapeHtml(profile.full_name)}</strong>, here is your reminder for your personal event on ${escapeHtml(formatDate(appt.appointment_date))} at ${formatTime(appt.start_time)}.</p>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:0 40px 28px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;">
+                <tr>
+                  <td style="padding:24px 28px;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+                      <tr>
+                        <td style="padding-bottom:16px;">
+                          <p style="margin:0 0 4px;font-size:11px;font-weight:600;color:#94a3b8;text-transform:uppercase;letter-spacing:0.08em;">Category</p>
+                          <p style="margin:0;font-size:15px;color:#1e293b;font-weight:500;">${escapeHtml(appt.appointment_type)}</p>
+                        </td>
+                      </tr>
+                      <tr>
+                        <td style="padding-bottom:16px;border-top:1px solid #e2e8f0;padding-top:16px;">
+                          <p style="margin:0 0 4px;font-size:11px;font-weight:600;color:#94a3b8;text-transform:uppercase;letter-spacing:0.08em;">Date &amp; Time</p>
+                          <p style="margin:0;font-size:15px;color:#1e293b;font-weight:500;">${escapeHtml(formatDate(appt.appointment_date))}</p>
+                          <p style="margin:2px 0 0;font-size:14px;color:#64748b;">${formatTime(appt.start_time)} – ${formatTime(appt.end_time)}</p>
+                        </td>
+                      </tr>
+                      ${appt.notes ? `
+                      <tr>
+                        <td style="border-top:1px solid #e2e8f0;padding-top:16px;">
+                          <p style="margin:0 0 4px;font-size:11px;font-weight:600;color:#94a3b8;text-transform:uppercase;letter-spacing:0.08em;">Notes</p>
+                          <p style="margin:0;font-size:14px;color:#475569;white-space:pre-wrap;">${escapeHtml(appt.notes)}</p>
+                        </td>
+                      </tr>` : ""}
+                    </table>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>`;
+
+  const html = buildEmailShell(innerContent, logoUrl);
+  return { subject, html, body: plainBody };
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
@@ -738,12 +808,41 @@ Deno.serve(async (req: Request) => {
         );
       }
 
-      const recipientType: "client" | "coworker" = body.recipient_type === "client" ? "client" : "coworker";
+      let isPersonal = Boolean(appt.is_personal);
+      let creatorId = appt.created_by || appt.assigned_to;
+      if (appt.id) {
+        const { data: dbAppt } = await supabase
+          .from("appointments")
+          .select("is_personal, created_by, assigned_to")
+          .eq("id", appt.id)
+          .maybeSingle<{ is_personal?: boolean | null; created_by?: string | null; assigned_to: string }>();
+        if (dbAppt) {
+          isPersonal = isPersonal || Boolean(dbAppt.is_personal);
+          creatorId = dbAppt.created_by || dbAppt.assigned_to || creatorId;
+        }
+      }
+
+      let effectiveProfile = profile;
+      if (isPersonal && creatorId) {
+        const { data: creatorRow } = await supabase
+          .from("profiles")
+          .select("full_name, email, phone, notify_day_of_whatsapp, notify_20min_before")
+          .eq("id", creatorId)
+          .maybeSingle<ProfileRow>();
+        if (creatorRow) {
+          effectiveProfile = creatorRow;
+        }
+      }
+
+      const recipientType: "client" | "coworker" = isPersonal
+        ? "coworker"
+        : (body.recipient_type === "client" ? "client" : "coworker");
 
       // SMS channel via Bird API
       if (body.channel === "sms") {
-        // Guard: skip if the customer has WhatsApp disabled or the recipient phone is a dummy/placeholder number.
-        if (appt.send_whatsapp === false || isDummyPhoneNumber(body.recipient_address)) {
+        const targetSmsAddress = isPersonal ? (effectiveProfile.phone || "") : body.recipient_address;
+        // Guard: skip if the customer has WhatsApp disabled (for non-personal) or the recipient phone is a dummy/placeholder number.
+        if ((!isPersonal && appt.send_whatsapp === false) || !targetSmsAddress || isDummyPhoneNumber(targetSmsAddress)) {
           return new Response(
             JSON.stringify({ status: "skipped", channel: "sms", softFail: true }),
             { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
@@ -755,7 +854,9 @@ Deno.serve(async (req: Request) => {
             { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
           );
         }
-        const smsMessage = buildClientSMS(appt, profile);
+        const smsMessage = isPersonal
+          ? buildScheduledWhatsappTemplate(appt, effectiveProfile, effectiveProfile.full_name)
+          : buildClientSMS(appt, effectiveProfile);
         if (!smsMessage.callbackNumber) {
           return new Response(
             JSON.stringify({
@@ -766,17 +867,19 @@ Deno.serve(async (req: Request) => {
             { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
           );
         }
-        const result = await sendBirdSMS(body.recipient_address, smsMessage, birdApiKey);
+        const result = await sendBirdSMS(targetSmsAddress, smsMessage, birdApiKey);
 
         if (result.success) {
           // Create a reminder_attempts record to track Bird delivery status via webhook
-          const originalMessage = `WhatsApp appointment confirmation to ${appt.client_name} for ${formatDate(appt.appointment_date)} at ${formatTime(appt.start_time)}`;
+          const originalMessage = isPersonal
+            ? `Personal WhatsApp reminder to ${effectiveProfile.full_name} for ${appt.client_name} on ${formatDate(appt.appointment_date)} at ${formatTime(appt.start_time)}`
+            : `WhatsApp appointment confirmation to ${appt.client_name} for ${formatDate(appt.appointment_date)} at ${formatTime(appt.start_time)}`;
           const { data: attemptRec } = await supabase
             .from("reminder_attempts")
             .insert({
               appointment_id: appt.id,
               channel: "sms",
-              recipient_address: body.recipient_address,
+              recipient_address: targetSmsAddress,
               bird_message_id: result.birdMessageId || null,
               delivery_status: "pending",
               template_slug: "appointment_confirmation",
@@ -795,23 +898,26 @@ Deno.serve(async (req: Request) => {
             .select("id")
             .maybeSingle();
 
-          const customerId = await resolveCustomerId(appt);
-          const logged = await insertSentEmail({
-            customer_id: customerId,
-            appointment_id: appt.id || null,
-            channel: "whatsapp",
-            recipient_email: appt.client_email || "",
-            recipient_phone: body.recipient_address,
-            recipient_name: appt.client_name,
-            subject: `WhatsApp Appointment Confirmation – ${smsMessage.companyName || appt.client_name}`,
-            body: originalMessage,
-          });
+          let logged = false;
+          if (!isPersonal) {
+            const customerId = await resolveCustomerId(appt);
+            logged = await insertSentEmail({
+              customer_id: customerId,
+              appointment_id: appt.id || null,
+              channel: "whatsapp",
+              recipient_email: appt.client_email || "",
+              recipient_phone: targetSmsAddress,
+              recipient_name: appt.client_name,
+              subject: `WhatsApp Appointment Confirmation – ${smsMessage.companyName || appt.client_name}`,
+              body: originalMessage,
+            });
+          }
 
           return new Response(
             JSON.stringify({
               status: "sent",
               channel: "sms",
-              recipient: body.recipient_address,
+              recipient: targetSmsAddress,
               bird_message_id: result.birdMessageId || null,
               attempt_id: attemptRec?.id || null,
               sent_email_logged: logged,
@@ -834,21 +940,24 @@ Deno.serve(async (req: Request) => {
       }
 
       // Default: email channel
-      const { subject, html: emailHtml, body: emailBody } = recipientType === "client"
-        ? buildClientEmail(appt, profile)
-        : buildCoworkerEmail(appt, profile);
+      const targetEmailAddress = isPersonal ? effectiveProfile.email : body.recipient_address;
+      const { subject, html: emailHtml, body: emailBody } = isPersonal
+        ? buildPersonalEmail(appt, effectiveProfile)
+        : recipientType === "client"
+          ? buildClientEmail(appt, effectiveProfile)
+          : buildCoworkerEmail(appt, effectiveProfile);
 
-      const result = await sendEmail(body.recipient_address, subject, emailBody, emailHtml);
+      const result = await sendEmail(targetEmailAddress, subject, emailBody, emailHtml);
 
       if (result.success) {
         let logged = false;
-        if (recipientType === "client") {
+        if (!isPersonal && recipientType === "client") {
           const customerId = await resolveCustomerId(appt);
           logged = await insertSentEmail({
             customer_id: customerId,
             appointment_id: appt.id || null,
             channel: "email",
-            recipient_email: body.recipient_address,
+            recipient_email: targetEmailAddress,
             recipient_phone: appt.client_phone || null,
             recipient_name: appt.client_name,
             subject,
@@ -856,7 +965,7 @@ Deno.serve(async (req: Request) => {
           });
         }
         return new Response(
-          JSON.stringify({ status: "sent", recipient: body.recipient_address, sent_email_logged: logged }),
+          JSON.stringify({ status: "sent", recipient: targetEmailAddress, sent_email_logged: logged }),
           { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
         );
       } else {
@@ -913,11 +1022,24 @@ Deno.serve(async (req: Request) => {
         continue;
       }
 
-      // Fetch coworker profile
+      const isPersonal = Boolean(appt.is_personal);
+
+      // Personal appointments never send customer reminders
+      if (isPersonal && reminder.recipient_type === "client") {
+        await supabase
+          .from("reminders")
+          .update({ status: "skipped", error_details: "Personal appointment — customer reminders disabled", attempted_at: now })
+          .eq("id", reminder.id);
+        results.push({ id: reminder.id, status: "skipped" });
+        continue;
+      }
+
+      // Fetch creator/coworker profile
+      const targetProfileId = isPersonal ? (appt.created_by || appt.assigned_to) : appt.assigned_to;
       const { data: profile } = await supabase
         .from("profiles")
         .select("full_name, email, phone, notify_day_of_whatsapp, notify_20min_before")
-        .eq("id", appt.assigned_to)
+        .eq("id", targetProfileId)
         .maybeSingle<ProfileRow>();
 
       if (!profile) {
@@ -929,26 +1051,30 @@ Deno.serve(async (req: Request) => {
         continue;
       }
 
+      const targetRecipientAddress = isPersonal ? profile.email : reminder.recipient_address;
+
       // Build email content
-      const { subject, html, body } = reminder.recipient_type === "client"
-        ? buildClientEmail(appt, profile)
-        : buildCoworkerEmail(appt, profile);
+      const { subject, html, body } = isPersonal
+        ? buildPersonalEmail(appt, profile)
+        : reminder.recipient_type === "client"
+          ? buildClientEmail(appt, profile)
+          : buildCoworkerEmail(appt, profile);
 
       // Send email
-      const result = await sendEmail(reminder.recipient_address, subject, body, html);
+      const result = await sendEmail(targetRecipientAddress, subject, body, html);
 
       if (result.success) {
         await supabase
           .from("reminders")
           .update({ status: "sent", attempted_at: now, error_details: "" })
           .eq("id", reminder.id);
-        if (reminder.recipient_type === "client") {
+        if (!isPersonal && reminder.recipient_type === "client") {
           const customerId = await resolveCustomerId(appt);
           await insertSentEmail({
             customer_id: customerId,
             appointment_id: appt.id,
             channel: "email",
-            recipient_email: reminder.recipient_address,
+            recipient_email: targetRecipientAddress,
             recipient_phone: appt.client_phone || null,
             recipient_name: appt.client_name,
             subject,
@@ -1140,10 +1266,11 @@ Deno.serve(async (req: Request) => {
             continue;
           }
 
+          const targetProfileId = appt.is_personal ? (appt.created_by || appt.assigned_to) : appt.assigned_to;
           const { data: empProfile } = await supabase
             .from("profiles")
             .select("full_name, email, phone, notify_day_of_whatsapp, notify_20min_before")
-            .eq("id", appt.assigned_to)
+            .eq("id", targetProfileId)
             .maybeSingle<ProfileRow>();
 
           if (!empProfile || empProfile.notify_20min_before !== true) {

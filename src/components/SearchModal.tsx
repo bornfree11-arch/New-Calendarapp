@@ -1,8 +1,9 @@
 import { useState, useEffect } from 'react';
+import { useAuth } from '@/context/AuthContext';
 import { searchAppointments } from '@/lib/store';
 import { Appointment, Profile } from '@/types';
 import { formatTime12, formatDateMedium, parseDateISO } from '@/lib/dateUtils';
-import { X, Search, Calendar, Loader2 } from 'lucide-react';
+import { X, Search, Calendar, Loader2, Lock } from 'lucide-react';
 
 interface SearchModalProps {
   profiles: Profile[];
@@ -11,6 +12,7 @@ interface SearchModalProps {
 }
 
 export function SearchModal({ profiles, onClose, onResultClick }: SearchModalProps) {
+  const { profile: currentUser } = useAuth();
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<Appointment[]>([]);
   const [searched, setSearched] = useState(false);
@@ -29,7 +31,7 @@ export function SearchModal({ profiles, onClose, onResultClick }: SearchModalPro
       setLoading(true);
       setError('');
       try {
-        const found = await searchAppointments(query.trim());
+        const found = await searchAppointments(query.trim(), currentUser?.id ?? null);
         setResults(found);
         setSearched(true);
       } catch (err) {
@@ -42,7 +44,7 @@ export function SearchModal({ profiles, onClose, onResultClick }: SearchModalPro
     }, 300);
 
     return () => clearTimeout(timer);
-  }, [query]);
+  }, [query, currentUser?.id]);
 
   const profileMap = new Map(profiles.map(p => [p.id, p]));
 
@@ -115,6 +117,12 @@ export function SearchModal({ profiles, onClose, onResultClick }: SearchModalPro
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center gap-2">
                         <span className="font-medium text-slate-800 text-sm truncate">{appt.client_name}</span>
+                        {appt.is_personal && (
+                          <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 bg-slate-800 text-white rounded-full font-medium shrink-0">
+                            <Lock className="w-2.5 h-2.5" />
+                            Personal
+                          </span>
+                        )}
                         <span className="text-xs text-slate-400">{appt.appointment_type}</span>
                       </div>
                       <div className="text-xs text-slate-500 mt-0.5">

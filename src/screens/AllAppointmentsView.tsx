@@ -8,7 +8,7 @@ import {
 } from '@/lib/store';
 import { useAuth } from '@/context/AuthContext';
 import { Appointment, AppointmentStatus, Company, Profile } from '@/types';
-import { formatDateMMDDYYYY, formatTime12, isEmbedded } from '@/lib/dateUtils';
+import { formatDateMMDDYYYY, formatTime12, formatRecurrenceLabel, isEmbedded } from '@/lib/dateUtils';
 import {
   Search,
   Loader2,
@@ -24,6 +24,8 @@ import {
   AlertCircle,
   X,
   History,
+  Lock,
+  Repeat,
 } from 'lucide-react';
 
 interface AllAppointmentsViewProps {
@@ -96,6 +98,9 @@ export function AllAppointmentsView({
   const [toast, setToast] = useState<ToastState | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [selectedCompanyId, setSelectedCompanyId] = useState<string>('all');
+  const [selectedUserId, setSelectedUserId] = useState<string>('all');
+  const [personalOnly, setPersonalOnly] = useState<boolean>(false);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const embedded = isEmbedded();
@@ -121,7 +126,7 @@ export function AllAppointmentsView({
     setLoading(true);
     setError('');
     try {
-      const data = await getAllAppointments();
+      const data = await getAllAppointments(currentUser?.id ?? null);
       setAppointments(data);
       setNowMs(Date.now());
     } catch (err) {
@@ -129,7 +134,7 @@ export function AllAppointmentsView({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [currentUser?.id]);
 
   useEffect(() => {
     loadAll();
@@ -166,50 +171,75 @@ export function AllAppointmentsView({
     }
   }
 
-  const searchFiltered = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return appointments;
-    const digits = q.replace(/\D/g, '');
-    return appointments.filter((appt) => {
-      const compName = (
-        (appt.company_id && companyMap.get(appt.company_id)?.name) ||
-        appt.company_snapshot?.name ||
-        ''
-      ).toLowerCase();
-      const coworkerName = (profileMap.get(appt.assigned_to)?.full_name || '').toLowerCase();
-      const phoneDigits = (appt.client_phone || '').replace(/\D/g, '');
-      return (
-        (appt.client_name || '').toLowerCase().includes(q) ||
-        (appt.client_email || '').toLowerCase().includes(q) ||
-        (appt.client_phone || '').toLowerCase().includes(q) ||
-        (digits.length >= 2 && phoneDigits.includes(digits)) ||
-        compName.includes(q) ||
-        coworkerName.includes(q) ||
-        (appt.appointment_type || '').toLowerCase().includes(q)
+  const baseFiltered = useMemo(() => {
+    let list = appointments;
+
+    if (selectedCompanyId !== 'all') {
+      list = list.filter((appt) => appt.company_id === selectedCompanyId);
+    }
+
+    if (selectedUserId !== 'all') {
+      list = list.filter(
+        (appt) => appt.assigned_to === selectedUserId || appt.created_by === selectedUserId
       );
-    });
-  }, [appointments, searchQuery, companyMap, profileMap]);
+    }
+
+    if (personalOnly) {
+      list = list.filter((appt) => appt.is_personal);
+    }
+
+    const q = searchQuery.trim().toLowerCase();
+    if (q) {
+      const digits = q.replace(/\D/g, '');
+      list = list.filter((appt) => {
+        const compName = (
+          (appt.company_id && companyMap.get(appt.company_id)?.name) ||
+          appt.company_snapshot?.name ||
+          ''
+        ).toLowerCase();
+        const coworkerName = (profileMap.get(appt.assigned_to)?.full_name || '').toLowerCase();
+        const phoneDigits = (appt.client_phone || '').replace(/\D/g, '');
+        return (
+          (appt.client_name || '').toLowerCase().includes(q) ||
+          (appt.client_email || '').toLowerCase().includes(q) ||
+          (appt.client_phone || '').toLowerCase().includes(q) ||
+          (digits.length >= 2 && phoneDigits.includes(digits)) ||
+          compName.includes(q) ||
+          coworkerName.includes(q) ||
+          (appt.appointment_type || '').toLowerCase().includes(q)
+        );
+      });
+    }
+
+    return list;
+  }, [appointments, selectedCompanyId, selectedUserId, personalOnly, searchQuery, companyMap, profileMap]);
 
   const counts = useMemo(() => {
     return {
-      all: searchFiltered.length,
-      scheduled: searchFiltered.filter((a) => matchesStatusFilter(a, 'scheduled', nowMs)).length,
-      completed: searchFiltered.filter((a) => matchesStatusFilter(a, 'completed', nowMs)).length,
-      cancelled: searchFiltered.filter((a) => matchesStatusFilter(a, 'cancelled', nowMs)).length,
-      rescheduled: searchFiltered.filter((a) => matchesStatusFilter(a, 'rescheduled', nowMs)).length,
-      past: searchFiltered.filter((a) => matchesStatusFilter(a, 'past', nowMs)).length,
+      all: baseFiltered.length,
+      scheduled: baseFiltered.filter((a) => matchesStatusFilter(a, 'scheduled', nowMs)).length,
+      completed: baseFiltered.filter((a) => matchesStatusFilter(a, 'completed', nowMs)).length,
+      cancelled: baseFiltered.filter((a) => matchesStatusFilter(a, 'cancelled', nowMs)).length,
+      rescheduled: baseFiltered.filter((a) => matchesStatusFilter(a, 'rescheduled', nowMs)).length,
+      past: baseFiltered.filter((a) => matchesStatusFilter(a, 'past', nowMs)).length,
     };
-  }, [searchFiltered, nowMs]);
+  }, [baseFiltered, nowMs]);
 
-    const visibleAppointments = useMemo(() => {
-    const filtered = searchFiltered.filter((a) => matchesStatusFilter(a, statusFilter, nowMs));
+  const visibleAppointments = useMemo(() => {
+    const filtered = baseFiltered.filter((a) => matchesStatusFilter(a, statusFilter, nowMs));
     return [...filtered].sort((a, b) =>
       statusFilter === 'past'
         ? getAppointmentDateTimeMs(b) - getAppointmentDateTimeMs(a)
         : getAppointmentDateTimeMs(a) - getAppointmentDateTimeMs(b)
     );
-  }, [searchFiltered, statusFilter, nowMs]);
+  }, [baseFiltered, statusFilter, nowMs]);
 
+  const hasActiveFilters =
+    searchQuery.trim() !== '' ||
+    statusFilter !== 'all' ||
+    selectedCompanyId !== 'all' ||
+    selectedUserId !== 'all' ||
+    personalOnly;
 
   return (
     <div className="min-h-screen bg-slate-50">
@@ -244,7 +274,7 @@ export function AllAppointmentsView({
           <div>
             <h2 className="text-xl font-semibold text-slate-800">All Appointments</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Search by customer or company, filter by status or past appointments, or update statuses directly.
+              Search by customer or company, filter by company, user, status, or personal, or update statuses directly.
             </p>
           </div>
           <button
@@ -258,6 +288,40 @@ export function AllAppointmentsView({
         </div>
 
         <div className="bg-white rounded-xl border border-slate-200 p-4 mb-4 space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Company Filter</label>
+              <select
+                value={selectedCompanyId}
+                onChange={(e) => setSelectedCompanyId(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none"
+              >
+                <option value="all">All Companies</option>
+                {companies.map((comp) => (
+                  <option key={comp.id} value={comp.id}>
+                    {comp.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">User / Employee Filter</label>
+              <select
+                value={selectedUserId}
+                onChange={(e) => setSelectedUserId(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none"
+              >
+                <option value="all">All Users</option>
+                {profiles.map((prof) => (
+                  <option key={prof.id} value={prof.id}>
+                    {prof.full_name || prof.email}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
@@ -269,43 +333,84 @@ export function AllAppointmentsView({
             />
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {(
-              [
-                { key: 'all', label: 'All', count: counts.all },
-                { key: 'scheduled', label: 'Pending / Scheduled', count: counts.scheduled },
-                { key: 'completed', label: 'Completed', count: counts.completed },
-                { key: 'cancelled', label: 'Cancelled', count: counts.cancelled },
-                { key: 'rescheduled', label: 'Rescheduled', count: counts.rescheduled },
-                { key: 'past', label: 'Past Appointments', count: counts.past },
-              ] as const
-            ).map((pill) => (
-              <button
-                key={pill.key}
-                type="button"
-                onClick={() => {
-                  setNowMs(Date.now());
-                  setStatusFilter(pill.key);
-                }}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition border flex items-center gap-1.5 ${
-                  statusFilter === pill.key
-                    ? 'bg-teal-600 text-white border-teal-600 shadow-sm'
-                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                }`}
-              >
-                {pill.key === 'past' && <History className="w-3.5 h-3.5" />}
-                <span>{pill.label}</span>
-                <span
-                  className={`px-1.5 py-0.2 rounded text-[11px] font-semibold ${
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex flex-wrap items-center gap-2">
+              {(
+                [
+                  { key: 'all', label: 'All', count: counts.all },
+                  { key: 'scheduled', label: 'Pending / Scheduled', count: counts.scheduled },
+                  { key: 'completed', label: 'Completed', count: counts.completed },
+                  { key: 'cancelled', label: 'Cancelled', count: counts.cancelled },
+                  { key: 'rescheduled', label: 'Rescheduled', count: counts.rescheduled },
+                  { key: 'past', label: 'Past Appointments', count: counts.past },
+                ] as const
+              ).map((pill) => (
+                <button
+                  key={pill.key}
+                  type="button"
+                  onClick={() => {
+                    setNowMs(Date.now());
+                    setStatusFilter(pill.key);
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition border flex items-center gap-1.5 ${
                     statusFilter === pill.key
-                      ? 'bg-teal-700 text-white'
-                      : 'bg-white text-slate-500 border border-slate-200'
+                      ? 'bg-teal-600 text-white border-teal-600 shadow-sm'
+                      : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
                   }`}
                 >
-                  {pill.count}
+                  {pill.key === 'past' && <History className="w-3.5 h-3.5" />}
+                  <span>{pill.label}</span>
+                  <span
+                    className={`px-1.5 py-0.2 rounded text-[11px] font-semibold ${
+                      statusFilter === pill.key
+                        ? 'bg-teal-700 text-white'
+                        : 'bg-white text-slate-500 border border-slate-200'
+                    }`}
+                  >
+                    {pill.count}
+                  </span>
+                </button>
+              ))}
+
+              <button
+                type="button"
+                onClick={() => setPersonalOnly((prev) => !prev)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition border flex items-center gap-1.5 ${
+                  personalOnly
+                    ? 'bg-slate-800 text-white border-slate-800 shadow-sm'
+                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>Personal</span>
+                <span
+                  className={`px-1.5 py-0.2 rounded text-[11px] font-semibold ${
+                    personalOnly
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-white text-slate-600 border border-slate-200'
+                  }`}
+                >
+                  {appointments.filter((a) => a.is_personal && (selectedCompanyId === 'all' || a.company_id === selectedCompanyId)).length}
                 </span>
               </button>
-            ))}
+            </div>
+
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setStatusFilter('all');
+                  setSelectedCompanyId('all');
+                  setSelectedUserId('all');
+                  setPersonalOnly(false);
+                }}
+                className="text-xs text-teal-600 hover:text-teal-700 font-medium flex items-center gap-1 ml-auto"
+              >
+                <X className="w-3.5 h-3.5" />
+                Clear Filters
+              </button>
+            )}
           </div>
         </div>
 
@@ -331,7 +436,7 @@ export function AllAppointmentsView({
             </div>
           ) : visibleAppointments.length === 0 ? (
             <div className="text-center py-12 text-slate-400 text-sm">
-              {searchQuery || statusFilter !== 'all'
+              {hasActiveFilters
                 ? 'No appointments match your current filters.'
                 : 'No appointments recorded yet.'}
             </div>
@@ -369,6 +474,18 @@ export function AllAppointmentsView({
                           <span className="font-semibold text-sm text-slate-800">
                             {appt.client_name}
                           </span>
+                          {appt.is_personal && (
+                            <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 bg-slate-800 text-white rounded-full font-medium">
+                              <Lock className="w-3 h-3" />
+                              Personal
+                            </span>
+                          )}
+                          {formatRecurrenceLabel(appt.recurrence_rule) && (
+                            <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 bg-teal-50 text-teal-700 border border-teal-200 rounded-full font-medium">
+                              <Repeat className="w-3 h-3" />
+                              {formatRecurrenceLabel(appt.recurrence_rule)}
+                            </span>
+                          )}
                           <span className="text-xs px-2 py-0.5 bg-slate-100 text-slate-600 rounded font-medium">
                             {appt.appointment_type}
                           </span>

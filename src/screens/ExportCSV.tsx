@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useAuth } from '@/context/AuthContext';
 import { getAppointments } from '@/lib/store';
 import { Appointment, Profile, Company } from '@/types';
 import { X, Download, FileText, Loader2 } from 'lucide-react';
@@ -19,6 +20,7 @@ function escapeCSVCell(value: string): string {
 }
 
 export function ExportCSV({ profiles, companies, onClose }: ExportCSVProps) {
+  const { profile: currentUser } = useAuth();
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [exported, setExported] = useState(false);
@@ -29,7 +31,7 @@ export function ExportCSV({ profiles, companies, onClose }: ExportCSVProps) {
     setLoading(true);
     setError('');
     try {
-      let appointments = await getAppointments();
+      let appointments = await getAppointments(currentUser?.id ?? null);
       appointments = appointments.sort((a, b) => a.appointment_date.localeCompare(b.appointment_date));
       if (startDate) appointments = appointments.filter(a => a.appointment_date >= startDate);
       if (endDate) appointments = appointments.filter(a => a.appointment_date <= endDate);

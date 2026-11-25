@@ -1,20 +1,22 @@
 import { useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { Appointment, Profile, Company, Customer } from '@/types';
-import { formatTime12, formatDateLong, formatDateMMDDYYYY, getInitials, isDummyPhoneNumber } from '@/lib/dateUtils';
+import { formatTime12, formatDateLong, formatDateMMDDYYYY, formatRecurrenceLabel, getInitials, isDummyPhoneNumber } from '@/lib/dateUtils';
 import { supabase } from '@/lib/supabase';
-import { findMatchingCustomer, saveCustomer, searchCustomers, logCalendarSentEmail, linkAppointmentCustomer, normalizeAppointmentStatus, formatAppointmentStatusLabel } from '@/lib/store';
-import { X, Edit2, Trash2, MapPin, Phone, Mail, Clock, Building, Send, MessageSquare, CheckCircle2, AlertCircle, BookUser, Link2, Loader2, Search, Globe, CalendarClock } from 'lucide-react';
+import { findMatchingCustomer, saveCustomer, searchCustomers, logCalendarSentEmail, linkAppointmentCustomer, normalizeAppointmentStatus, formatAppointmentStatusLabel, deleteRecurringAppointments, cancelRecurringAppointments, updateAppointmentStatus } from '@/lib/store';
+import { X, Edit2, Trash2, MapPin, Phone, Mail, Clock, Building, Send, MessageSquare, CheckCircle2, AlertCircle, BookUser, Link2, Loader2, Search, Globe, CalendarClock, Lock, Repeat, XCircle } from 'lucide-react';
 
 interface AppointmentDetailsProps {
   appointment: Appointment;
   profile?: Profile;
+  creatorProfile?: Profile;
   company?: Company | null;
   onEdit: () => void;
   onReschedule?: () => void;
   onDelete: () => void;
   onClose: () => void;
   onCustomerLinked?: (customerId: string) => void;
+  onSeriesChanged?: () => void;
 }
 
 const STATUS_BADGE: Record<string, string> = {
@@ -28,14 +30,21 @@ const STATUS_BADGE: Record<string, string> = {
 export function AppointmentDetails({
   appointment,
   profile,
+  creatorProfile,
   company,
   onEdit,
   onReschedule,
   onDelete,
   onClose,
   onCustomerLinked,
+  onSeriesChanged,
 }: AppointmentDetailsProps) {
   const { profile: currentUser } = useAuth();
+  const isPersonal = Boolean(appointment.is_personal);
+  const recurrenceLabel = formatRecurrenceLabel(appointment.recurrence_rule);
+  const isRecurring = Boolean(appointment.recurrence_group_id) || Boolean(recurrenceLabel);
+  const isAlreadyCancelled = normalizeAppointmentStatus(appointment.status) === 'cancelled';
+  const ownerProfile = creatorProfile || profile || currentUser || undefined;
   const [reminderStatus, setReminderStatus] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle');
   const [reminderError, setReminderError] = useState('');
   const [smsStatus, setSmsStatus] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle');
@@ -47,11 +56,15 @@ export function AppointmentDetails({
   const [linkQuery, setLinkQuery] = useState('');
   const [linkResults, setLinkResults] = useState<Customer[]>([]);
   const [linkLoading, setLinkLoading] = useState(false);
+  const [seriesAction, setSeriesAction] = useState<'delete' | 'cancel' | null>(null);
+  const [seriesLoading, setSeriesLoading] = useState(false);
+  const [seriesError, setSeriesError] = useState('');
 
   async function handleSendReminder() {
-    if (!appointment.client_email) {
+    const targetEmail = isPersonal ? (ownerProfile?.email || '') : (appointment.client_email || '');
+    if (!targetEmail) {
       setReminderStatus('error');
-      setReminderError('No client email address on file.');
+      setReminderError(isPersonal ? 'No email address found for your profile.' : 'No client email address on file.');
       return;
     }
     setReminderStatus('sending');
@@ -61,8 +74,8 @@ export function AppointmentDetails({
         method: 'POST',
         body: JSON.stringify({
           manual: true,
-          recipient_type: 'client',
-          recipient_address: appointment.client_email,
+          recipient_type: isPersonal ? 'coworker' : 'client',
+          recipient_address: targetEmail,
           appointment: {
             id: appointment.id,
             appointment_date: appointment.appointment_date,
@@ -70,22 +83,24 @@ export function AppointmentDetails({
             end_time: appointment.end_time,
             appointment_type: appointment.appointment_type,
             client_name: appointment.client_name,
-            client_phone: appointment.client_phone,
-            client_email: appointment.client_email,
+            client_phone: isPersonal ? '' : appointment.client_phone,
+            client_email: isPersonal ? '' : appointment.client_email,
             notes: appointment.notes,
             assigned_to: appointment.assigned_to,
-            customer_id: linkedCustomerId || appointment.customer_id || null,
+            created_by: appointment.created_by,
+            is_personal: isPersonal,
+            customer_id: isPersonal ? null : (linkedCustomerId || appointment.customer_id || null),
             company_id: appointment.company_id || null,
             company_snapshot: appointment.company_snapshot,
           },
-          profile: profile
-            ? { full_name: profile.full_name, email: profile.email }
+          profile: ownerProfile
+            ? { full_name: ownerProfile.full_name, email: ownerProfile.email }
             : null,
         }),
       });
       if (error) throw error;
       if (data?.status === 'sent') {
-        if (!data?.sent_email_logged) {
+        if (!isPersonal && !data?.sent_email_logged) {
           const compLabel = company?.name || appointment.company_snapshot?.name || 'Our Office';
           await logCalendarSentEmail({
             customer_id: linkedCustomerId || appointment.customer_id || null,
@@ -111,9 +126,10 @@ export function AppointmentDetails({
   }
 
   async function handleSendSMS() {
-    if (!appointment.client_phone) {
+    const targetPhone = isPersonal ? (ownerProfile?.phone || '') : (appointment.client_phone || '');
+    if (!targetPhone || isDummyPhoneNumber(targetPhone)) {
       setSmsStatus('error');
-      setSmsError('No client phone number on file.');
+      setSmsError(isPersonal ? 'No valid phone number found on your profile.' : 'No client phone number on file.');
       return;
     }
     setSmsStatus('sending');
@@ -124,8 +140,8 @@ export function AppointmentDetails({
         body: JSON.stringify({
           manual: true,
           channel: 'sms',
-          recipient_type: 'client',
-          recipient_address: appointment.client_phone,
+          recipient_type: isPersonal ? 'coworker' : 'client',
+          recipient_address: targetPhone,
           appointment: {
             id: appointment.id,
             appointment_date: appointment.appointment_date,
@@ -133,22 +149,24 @@ export function AppointmentDetails({
             end_time: appointment.end_time,
             appointment_type: appointment.appointment_type,
             client_name: appointment.client_name,
-            client_phone: appointment.client_phone,
-            client_email: appointment.client_email,
+            client_phone: isPersonal ? '' : appointment.client_phone,
+            client_email: isPersonal ? '' : appointment.client_email,
             notes: appointment.notes,
             assigned_to: appointment.assigned_to,
-            customer_id: linkedCustomerId || appointment.customer_id || null,
+            created_by: appointment.created_by,
+            is_personal: isPersonal,
+            customer_id: isPersonal ? null : (linkedCustomerId || appointment.customer_id || null),
             company_id: appointment.company_id || null,
             company_snapshot: appointment.company_snapshot,
           },
-          profile: profile
-            ? { full_name: profile.full_name, email: profile.email, phone: profile.phone }
+          profile: ownerProfile
+            ? { full_name: ownerProfile.full_name, email: ownerProfile.email, phone: ownerProfile.phone }
             : null,
         }),
       });
       if (error) throw error;
       if (data?.status === 'sent') {
-        if (!data?.sent_email_logged) {
+        if (!isPersonal && !data?.sent_email_logged) {
           const compLabel = company?.name || appointment.company_snapshot?.name || 'Our Office';
           await logCalendarSentEmail({
             customer_id: linkedCustomerId || appointment.customer_id || null,
@@ -236,6 +254,38 @@ export function AppointmentDetails({
     }
   }
 
+  async function handleSeriesScopeConfirm(scope: 'single' | 'future') {
+    if (!seriesAction) return;
+    setSeriesLoading(true);
+    setSeriesError('');
+    try {
+      if (seriesAction === 'delete') {
+        await deleteRecurringAppointments(appointment, scope, currentUser?.id || null);
+      } else {
+        await cancelRecurringAppointments(appointment, scope, currentUser?.id || null);
+      }
+      setSeriesAction(null);
+      onSeriesChanged?.();
+    } catch (err) {
+      setSeriesError(err instanceof Error ? err.message : 'Failed to update recurring appointment.');
+    } finally {
+      setSeriesLoading(false);
+    }
+  }
+
+  async function handleCancelSingleNonRecurring() {
+    setSeriesLoading(true);
+    setSeriesError('');
+    try {
+      await updateAppointmentStatus(appointment.id, 'Cancelled', currentUser?.id || null);
+      onSeriesChanged?.();
+    } catch (err) {
+      setSeriesError(err instanceof Error ? err.message : 'Failed to cancel appointment.');
+    } finally {
+      setSeriesLoading(false);
+    }
+  }
+
   // Parse company snapshot for display
   const snapshot = appointment.company_snapshot;
   const companyName = company?.name || snapshot?.name || 'No company assigned';
@@ -276,8 +326,27 @@ export function AppointmentDetails({
 
         <div className="px-6 py-4 space-y-4">
           {/* Status badge */}
-          <div className={`inline-flex items-center px-3 py-1 rounded-full text-sm font-medium ${STATUS_BADGE[normalizeAppointmentStatus(appointment.status)] || 'bg-slate-100 text-slate-700'}`}>
-            {formatAppointmentStatusLabel(appointment.status)}
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className={`inline-flex items-center px-3 py-1 rounded-full text-sm font-medium ${STATUS_BADGE[normalizeAppointmentStatus(appointment.status)] || 'bg-slate-100 text-slate-700'}`}>
+              {formatAppointmentStatusLabel(appointment.status)}
+            </div>
+            {isPersonal && (
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-slate-800 text-white">
+                <Lock className="w-3 h-3" />
+                Personal (Private)
+              </div>
+            )}
+            {isRecurring && (
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-teal-50 text-teal-700 border border-teal-200">
+                <Repeat className="w-3 h-3" />
+                <span>{recurrenceLabel || 'Recurring'}</span>
+                {appointment.recurrence_end_date && (
+                  <span className="text-teal-600/80">
+                    · Until {formatDateMMDDYYYY(appointment.recurrence_end_date)}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Date and time */}
@@ -300,20 +369,29 @@ export function AppointmentDetails({
             <div className="text-sm text-slate-700">{profile?.full_name || 'Unknown'}</div>
           </div>
 
-          {/* Client contact */}
-          <div className="border-t border-slate-100 pt-3 space-y-1.5">
-            <div className="text-xs font-medium text-slate-400 uppercase tracking-wide mb-1">Client Contact</div>
-            <div className="flex items-center gap-2 text-sm text-slate-700">
-              <Phone className="w-4 h-4 text-slate-400" />
-              {appointment.client_phone}
-            </div>
-            {appointment.client_email && (
-              <div className="flex items-center gap-2 text-sm text-slate-700">
-                <Mail className="w-4 h-4 text-slate-400" />
-                {appointment.client_email}
+          {/* Client contact / Privacy note */}
+          {isPersonal ? (
+            <div className="border-t border-slate-100 pt-3">
+              <div className="text-xs text-teal-800 bg-teal-50 border border-teal-200 rounded-lg px-3 py-2 flex items-center gap-2">
+                <Lock className="w-3.5 h-3.5 shrink-0 text-teal-700" />
+                <span>Private to you. Does not block team slots; reminders go only to you.</span>
               </div>
-            )}
-          </div>
+            </div>
+          ) : (
+            <div className="border-t border-slate-100 pt-3 space-y-1.5">
+              <div className="text-xs font-medium text-slate-400 uppercase tracking-wide mb-1">Client Contact</div>
+              <div className="flex items-center gap-2 text-sm text-slate-700">
+                <Phone className="w-4 h-4 text-slate-400" />
+                {appointment.client_phone}
+              </div>
+              {appointment.client_email && (
+                <div className="flex items-center gap-2 text-sm text-slate-700">
+                  <Mail className="w-4 h-4 text-slate-400" />
+                  {appointment.client_email}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Company info */}
           <div className="border-t border-slate-100 pt-3">
@@ -349,8 +427,8 @@ export function AppointmentDetails({
             </div>
           )}
 
-          {/* Customer book status */}
-          {linkedCustomerId ? (
+          {/* Customer book status (hidden for personal appointments) */}
+          {!isPersonal && (linkedCustomerId ? (
             <div className="border-t border-slate-100 pt-3">
               <div className="inline-flex items-center gap-1.5 text-sm text-teal-700 bg-teal-50 border border-teal-200 rounded-lg px-3 py-1.5 font-medium">
                 <BookUser className="w-4 h-4" />
@@ -433,14 +511,16 @@ export function AppointmentDetails({
                 </div>
               )}
             </div>
-          )}
+          ))}
         </div>
 
         {/* Reminder status feedback */}
         {reminderStatus === 'sent' && (
           <div className="mx-6 mb-2 flex items-center gap-2 text-sm text-green-700 bg-green-50 border border-green-200 rounded-lg px-4 py-2.5">
             <CheckCircle2 className="w-4 h-4 shrink-0" />
-            Reminder email sent to {appointment.client_email}
+            {isPersonal
+              ? `Personal reminder email sent to ${ownerProfile?.email || 'your email'}`
+              : `Reminder email sent to ${appointment.client_email}`}
           </div>
         )}
         {reminderStatus === 'error' && (
@@ -452,13 +532,67 @@ export function AppointmentDetails({
         {smsStatus === 'sent' && (
           <div className="mx-6 mb-2 flex items-center gap-2 text-sm text-green-700 bg-green-50 border border-green-200 rounded-lg px-4 py-2.5">
             <CheckCircle2 className="w-4 h-4 shrink-0" />
-            Text notification sent to {appointment.client_phone}
+            {isPersonal
+              ? `Personal text reminder sent to ${ownerProfile?.phone || 'your phone'}`
+              : `Text notification sent to ${appointment.client_phone}`}
           </div>
         )}
         {smsStatus === 'error' && (
           <div className="mx-6 mb-2 flex items-center gap-2 text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-4 py-2.5">
             <AlertCircle className="w-4 h-4 shrink-0" />
             {smsError || 'Failed to send text notification.'}
+          </div>
+        )}
+
+        {seriesError && (
+          <div className="mx-6 mb-2 flex items-center gap-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-4 py-2.5">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            {seriesError}
+          </div>
+        )}
+
+        {seriesAction && (
+          <div className="mx-6 mb-3 bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="text-sm font-semibold text-slate-800">
+                  {seriesAction === 'delete' ? 'Delete Recurring Appointment' : 'Cancel Recurring Appointment'}
+                </div>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  {seriesAction === 'delete'
+                    ? 'Choose whether to delete only this date or this and all future occurrences.'
+                    : 'Choose whether to cancel only this date or this and all future occurrences.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={seriesLoading}
+                onClick={() => { setSeriesAction(null); setSeriesError(''); }}
+                className="p-1 text-slate-400 hover:text-slate-600 rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <button
+                type="button"
+                disabled={seriesLoading}
+                onClick={() => handleSeriesScopeConfirm('single')}
+                className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 transition disabled:opacity-50"
+              >
+                {seriesLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                This Occurrence Only
+              </button>
+              <button
+                type="button"
+                disabled={seriesLoading}
+                onClick={() => handleSeriesScopeConfirm('future')}
+                className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-red-600 hover:bg-red-700 text-white transition disabled:opacity-50"
+              >
+                {seriesLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                This &amp; All Future Occurrences
+              </button>
+            </div>
           </div>
         )}
 
@@ -476,18 +610,30 @@ export function AppointmentDetails({
           )}
           <button
             onClick={handleSendReminder}
-            disabled={reminderStatus === 'sending'}
+            disabled={reminderStatus === 'sending' || (isPersonal && !ownerProfile?.email)}
             className="flex items-center justify-center gap-2 bg-teal-50 hover:bg-teal-100 text-teal-700 font-medium py-2.5 px-3.5 rounded-lg transition text-sm disabled:opacity-50"
-            title={appointment.client_email ? `Send reminder email to ${appointment.client_email}` : 'No client email on file'}
+            title={
+              isPersonal
+                ? (ownerProfile?.email ? `Send personal reminder email to ${ownerProfile.email}` : 'No email on your profile')
+                : (appointment.client_email ? `Send reminder email to ${appointment.client_email}` : 'No client email on file')
+            }
           >
             <Send className="w-4 h-4" />
             {reminderStatus === 'sending' ? 'Sending...' : 'Reminder'}
           </button>
           <button
             onClick={handleSendSMS}
-            disabled={smsStatus === 'sending' || appointment.send_whatsapp === false || !appointment.client_phone || isDummyPhoneNumber(appointment.client_phone)}
+            disabled={
+              isPersonal
+                ? (smsStatus === 'sending' || !ownerProfile?.phone || isDummyPhoneNumber(ownerProfile.phone))
+                : (smsStatus === 'sending' || appointment.send_whatsapp === false || !appointment.client_phone || isDummyPhoneNumber(appointment.client_phone))
+            }
             className="flex items-center justify-center gap-2 bg-blue-50 hover:bg-blue-100 text-blue-700 font-medium py-2.5 px-3.5 rounded-lg transition text-sm disabled:opacity-50"
-            title={appointment.send_whatsapp === false ? 'WhatsApp is disabled for this customer' : !appointment.client_phone ? 'No client phone on file' : isDummyPhoneNumber(appointment.client_phone) ? 'Phone number is not a valid mobile number' : `Send text to ${appointment.client_phone}`}
+            title={
+              isPersonal
+                ? (!ownerProfile?.phone || isDummyPhoneNumber(ownerProfile.phone) ? 'No valid phone number on your profile' : `Send personal text reminder to ${ownerProfile.phone}`)
+                : (appointment.send_whatsapp === false ? 'WhatsApp is disabled for this customer' : !appointment.client_phone ? 'No client phone on file' : isDummyPhoneNumber(appointment.client_phone) ? 'Phone number is not a valid mobile number' : `Send text to ${appointment.client_phone}`)
+            }
           >
             <MessageSquare className="w-4 h-4" />
             {smsStatus === 'sending' ? 'Sending...' : 'Text'}
@@ -499,9 +645,36 @@ export function AppointmentDetails({
             <Edit2 className="w-4 h-4" />
             Edit
           </button>
+          {!isAlreadyCancelled && (
+            <button
+              type="button"
+              disabled={seriesLoading}
+              onClick={() => {
+                setSeriesError('');
+                if (isRecurring) {
+                  setSeriesAction('cancel');
+                } else {
+                  handleCancelSingleNonRecurring();
+                }
+              }}
+              className="flex items-center justify-center gap-2 bg-amber-50 hover:bg-amber-100 text-amber-700 font-medium py-2.5 px-3.5 rounded-lg transition text-sm disabled:opacity-50"
+            >
+              <XCircle className="w-4 h-4" />
+              Cancel Appt
+            </button>
+          )}
           <button
-            onClick={onDelete}
-            className="flex items-center justify-center gap-2 bg-red-50 hover:bg-red-100 text-red-600 font-medium py-2.5 px-3.5 rounded-lg transition text-sm"
+            type="button"
+            disabled={seriesLoading}
+            onClick={() => {
+              setSeriesError('');
+              if (isRecurring) {
+                setSeriesAction('delete');
+              } else {
+                onDelete();
+              }
+            }}
+            className="flex items-center justify-center gap-2 bg-red-50 hover:bg-red-100 text-red-600 font-medium py-2.5 px-3.5 rounded-lg transition text-sm disabled:opacity-50"
           >
             <Trash2 className="w-4 h-4" />
             Delete

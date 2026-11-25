@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { useAuth } from '@/context/AuthContext';
 import { getProfiles, getAppointmentsByDateRange, getTasksByDateRange } from '@/lib/store';
 import { Appointment, Profile } from '@/types';
 import { MonthCalendar } from '@/components/MonthCalendar';
@@ -32,6 +33,7 @@ export function MonthlyView({
   onNewTask,
   dataVersion,
 }: MonthlyViewProps) {
+  const { profile: currentUser } = useAuth();
   const [centerDate, setCenterDate] = useState(new Date());
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [appointments, setAppointments] = useState<Appointment[]>([]);
@@ -67,7 +69,7 @@ export function MonthlyView({
 
     try {
       const [a, t] = await Promise.all([
-        getAppointmentsByDateRange(formatDateISO(startDate), formatDateISO(endDate)),
+        getAppointmentsByDateRange(formatDateISO(startDate), formatDateISO(endDate), currentUser?.id ?? null),
         getTasksByDateRange(formatDateISO(startDate), formatDateISO(endDate)),
       ]);
       setAppointments(a);
@@ -77,7 +79,7 @@ export function MonthlyView({
     } finally {
       setLoading(false);
     }
-  }, [centerDate]);
+  }, [centerDate, currentUser?.id]);
 
   useEffect(() => { loadProfiles(); }, [loadProfiles, dataVersion]);
   useEffect(() => { loadAppointments(); }, [loadAppointments, dataVersion]);

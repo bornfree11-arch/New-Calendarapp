@@ -64,11 +64,12 @@ export function useAppointmentAlerts({ profile, authLoading, dataVersion }: UseA
       const todayISO = formatDateISO(now);
       const nowMs = now.getTime();
 
-      const todaysAppointments = await getAppointmentsByDate(todayISO);
+      const todaysAppointments = await getAppointmentsByDate(todayISO, profile.id);
 
       const newlyTriggered: UpcomingAppointmentAlert[] = [];
 
       for (const appt of todaysAppointments) {
+        if (appt.is_personal && appt.created_by !== profile.id && appt.assigned_to !== profile.id) continue;
         if (appt.status !== 'Scheduled' && appt.status !== 'Rescheduled') continue;
 
         const startMs = parseAppointmentStartMs(appt);

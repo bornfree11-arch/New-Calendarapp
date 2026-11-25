@@ -167,8 +167,8 @@ export function CustomerDirectory({ onClose, onDataChange, onOpenAppointment, da
     setError('');
     setImportSummary(null);
     try {
-      const appointments = await getAppointments();
-      const companyAppointments = appointments.filter(a => a.company_id === selectedCompanyId);
+      const appointments = await getAppointments(currentUser?.id ?? null);
+      const companyAppointments = appointments.filter(a => !a.is_personal && a.company_id === selectedCompanyId);
       let created = 0;
       let linked = 0;
       let skipped = 0;

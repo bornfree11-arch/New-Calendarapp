@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useAuth } from '@/context/AuthContext';
-import { saveAppointment, getAppointmentsByDate, searchAppointments, searchCustomers, buildCompanySnapshot, findMatchingCustomer, saveCustomer, getCustomerById, logCalendarSentEmail } from '@/lib/store';
+import { saveAppointment, getAppointmentsByDate, getAppointmentsByDateRange, searchAppointments, searchCustomers, buildCompanySnapshot, findMatchingCustomer, saveCustomer, getCustomerById, logCalendarSentEmail, isAppointmentBlockingSlot } from '@/lib/store';
 import {
   Appointment,
   Profile,
@@ -10,9 +10,11 @@ import {
   AppointmentType,
   AppointmentStatus,
   DurationMinutes,
+  RecurrenceRule,
   APPOINTMENT_TYPES,
   APPOINTMENT_STATUSES,
   DURATIONS,
+  RECURRENCE_RULES,
 } from '@/types';
 import {
   formatDateISO,
@@ -23,8 +25,9 @@ import {
   isValidPhoneNumber,
   isValidEmail,
   isDummyPhoneNumber,
+  generateRecurringOccurrenceDates,
 } from '@/lib/dateUtils';
-import { X, Save, AlertTriangle, Search, Loader2, MessageCircle, Users, BookUser, Globe, CalendarClock } from 'lucide-react';
+import { X, Save, AlertTriangle, Search, Loader2, MessageCircle, Users, BookUser, Globe, CalendarClock, Lock, Repeat } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 
 interface AppointmentFormProps {
@@ -121,8 +124,42 @@ export function AppointmentForm({
   const [saveAsGlobal, setSaveAsGlobal] = useState(false);
   const [linkedCustomer, setLinkedCustomer] = useState<Customer | null>(null);
   const [companyConflictCustomer, setCompanyConflictCustomer] = useState<Customer | null>(null);
+  const [isPersonal, setIsPersonal] = useState<boolean>(Boolean(appointment?.is_personal));
+  const isOriginallyRecurring = Boolean(appointment?.recurrence_group_id) || (appointment?.recurrence_rule && appointment.recurrence_rule !== 'none');
+  const [updateScope, setUpdateScope] = useState<'single' | 'future'>('single');
+  const [recurrenceRule, setRecurrenceRule] = useState<RecurrenceRule>(() => {
+    const r = (appointment?.recurrence_rule || 'none').toLowerCase();
+    return r === 'weekly' || r === 'monthly' || r === 'yearly' ? r : 'none';
+  });
+  const [recurrenceEndDate, setRecurrenceEndDate] = useState<string>(() => appointment?.recurrence_end_date || '');
   const [nameSuggestions, setNameSuggestions] = useState<Customer[]>([]);
   const [showNameSuggestions, setShowNameSuggestions] = useState(false);
+
+  const recurrencePreviewDates = useMemo(() => {
+    if (recurrenceRule === 'none' || !date) return [];
+    if (recurrenceEndDate && recurrenceEndDate < date) return [];
+    if (appointment && isOriginallyRecurring && recurrenceRule === appointment.recurrence_rule) return [];
+    return generateRecurringOccurrenceDates(date, recurrenceRule, recurrenceEndDate || null);
+  }, [appointment, isOriginallyRecurring, recurrenceRule, date, recurrenceEndDate]);
+
+  function handleTogglePersonal(checked: boolean) {
+    setIsPersonal(checked);
+    setOverlapWarnings([]);
+    setAcknowledgedOverlaps(false);
+    setError('');
+    if (checked) {
+      if (currentUser?.id) {
+        setAssignedTo(currentUser.id);
+      }
+      setSendWhatsapp(false);
+      setSelectedCustomerId(null);
+      setLinkedCustomer(null);
+      setCompanyConflictCustomer(null);
+      setShowCustomerSearch(false);
+      setShowClientSearch(false);
+      setShowNameSuggestions(false);
+    }
+  }
 
   const timeSlotOptions = useMemo(() => {
     const slots: string[] = [];
@@ -172,9 +209,9 @@ export function AppointmentForm({
             setClientSearchResults([]);
             return;
           }
-          const all = await searchAppointments(clientSearchQuery);
+          const all = await searchAppointments(clientSearchQuery, currentUser?.id ?? null);
           for (const row of all) {
-            if (row.company_id !== companyId) continue;
+            if (row.is_personal || row.company_id !== companyId) continue;
             const key = `${row.client_name}-${row.client_phone}`;
             if (!seen.has(key)) {
               seen.add(key);
@@ -196,7 +233,7 @@ export function AppointmentForm({
     } else {
       setClientSearchResults([]);
     }
-  }, [clientSearchQuery, companyId]);
+  }, [clientSearchQuery, companyId, currentUser?.id]);
 
   useEffect(() => {
     if (!showCustomerSearch) return;
@@ -278,13 +315,13 @@ export function AppointmentForm({
   }, [whatsappDisabled, sendWhatsapp]);
 
   useEffect(() => {
-    if (appointment) return;
+    if (appointment || isPersonal) return;
     const digits = clientPhone.replace(/\D/g, '');
     const isValidRealPhone = digits.length === 10 && !isDummyPhoneNumber(clientPhone);
     if (isValidRealPhone && !whatsappManuallyUnchecked) {
       setSendWhatsapp(true);
     }
-  }, [appointment, clientPhone, whatsappManuallyUnchecked]);
+  }, [appointment, isPersonal, clientPhone, whatsappManuallyUnchecked]);
 
   const sameDayAppts: Appointment[] = [];
 
@@ -295,14 +332,14 @@ export function AppointmentForm({
 
     let sameDay: Appointment[];
     try {
-      sameDay = await getAppointmentsByDate(date);
+      sameDay = await getAppointmentsByDate(date, currentUser?.id ?? null);
     } catch {
       return [];
     }
     sameDayAppts.length = 0;
     sameDayAppts.push(...sameDay);
 
-    const filtered = sameDay.filter(a => a.id !== excludeId && a.status !== 'Cancelled');
+    const filtered = sameDay.filter(a => a.id !== excludeId && isAppointmentBlockingSlot(a));
 
     for (const other of filtered) {
       if (other.start_time < newEnd && other.end_time > newStart) {
@@ -333,10 +370,13 @@ export function AppointmentForm({
         setError('Cannot create appointments in the past. Please select today or a future date.');
         return;
       }
-      if (!clientName.trim()) { setError('Client name is required.'); return; }
-      if (clientPhone && !isValidPhoneNumber(clientPhone)) { setError('Please enter a valid US phone number: (555) 123-4567'); return; }
-      if (clientEmail && !isValidEmail(clientEmail)) { setError('Please enter a valid email address.'); return; }
-      if (!assignedTo) { setError('Please assign a coworker.'); return; }
+      if (!isPersonal) {
+        if (!clientName.trim()) { setError('Client name is required.'); return; }
+        if (clientPhone && !isValidPhoneNumber(clientPhone)) { setError('Please enter a valid US phone number: (555) 123-4567'); return; }
+        if (clientEmail && !isValidEmail(clientEmail)) { setError('Please enter a valid email address.'); return; }
+      }
+      const effectiveAssignedTo = isPersonal ? (currentUser?.id || assignedTo) : assignedTo;
+      if (!effectiveAssignedTo) { setError('Please assign a coworker.'); return; }
 
       const endTimeCalc = calculateEndTime(startTime, duration);
       if (endTimeCalc > '19:00:00') {
@@ -344,20 +384,55 @@ export function AppointmentForm({
         return;
       }
 
-      if (!acknowledgedOverlaps && !conflictResolution) {
+      if (!appointment && recurrenceRule !== 'none' && recurrenceEndDate && recurrenceEndDate < date) {
+        setError('Repeat Until date must be on or after the appointment start date.');
+        return;
+      }
+
+      if (!isPersonal && !acknowledgedOverlaps && !conflictResolution) {
         setCheckingOverlaps(true);
         const overlaps = await checkOverlaps(appointment?.id);
-        setCheckingOverlaps(false);
 
         const sameUserOverlaps = overlaps.filter(w => {
-          const otherAppt = sameDayAppts.find(a => a.client_name === w.client_name && a.start_time === w.start_time);
-          return otherAppt?.assigned_to === assignedTo;
+          const otherAppt = sameDayAppts.find(a => isAppointmentBlockingSlot(a) && a.client_name === w.client_name && a.start_time === w.start_time);
+          return otherAppt?.assigned_to === effectiveAssignedTo;
         });
 
         if (sameUserOverlaps.length > 0) {
+          setCheckingOverlaps(false);
           setError('Error: This user already has an appointment scheduled at this time. Appointments can not overlap for same user.');
           return;
         }
+
+        if (!appointment && recurrenceRule !== 'none' && recurrencePreviewDates.length > 1) {
+          try {
+            const rangeAppts = await getAppointmentsByDateRange(
+              recurrencePreviewDates[0],
+              recurrencePreviewDates[recurrencePreviewDates.length - 1],
+              currentUser?.id ?? null,
+            );
+            const occDateSet = new Set(recurrencePreviewDates);
+            const futureConflict = rangeAppts.find(
+              a =>
+                occDateSet.has(a.appointment_date) &&
+                a.assigned_to === effectiveAssignedTo &&
+                isAppointmentBlockingSlot(a) &&
+                a.start_time < endTimeCalc &&
+                a.end_time > startTime,
+            );
+            if (futureConflict) {
+              setCheckingOverlaps(false);
+              setError(
+                `Error: This user already has an appointment scheduled on ${formatDateMMDDYYYY(futureConflict.appointment_date)} at ${formatTime12(futureConflict.start_time)}. Appointments can not overlap for same user.`,
+              );
+              return;
+            }
+          } catch {
+            // Let DB exclusion constraint enforce if range check fails
+          }
+        }
+
+        setCheckingOverlaps(false);
 
         const otherUserOverlaps = overlaps.filter(w => !sameUserOverlaps.includes(w));
         if (otherUserOverlaps.length > 0) {
@@ -366,10 +441,10 @@ export function AppointmentForm({
         }
       }
 
-      // Resolve linked customer record if linked
-      let resolvedCustomerId = selectedCustomerId;
-      let activeLinkedCustomer = linkedCustomer;
-      if (resolvedCustomerId && !activeLinkedCustomer) {
+      // Resolve linked customer record if linked (disabled for personal appointments)
+      let resolvedCustomerId: string | null = isPersonal ? null : selectedCustomerId;
+      let activeLinkedCustomer = isPersonal ? null : linkedCustomer;
+      if (!isPersonal && resolvedCustomerId && !activeLinkedCustomer) {
         activeLinkedCustomer = await getCustomerById(resolvedCustomerId);
         if (activeLinkedCustomer) {
           setLinkedCustomer(activeLinkedCustomer);
@@ -378,6 +453,7 @@ export function AppointmentForm({
 
       // Guard against silent cross-company customer reassignment
       const hasCrossCompanyConflict = Boolean(
+        !isPersonal &&
         activeLinkedCustomer &&
         !activeLinkedCustomer.is_global &&
         activeLinkedCustomer.company_id !== null &&
@@ -390,7 +466,7 @@ export function AppointmentForm({
       }
 
       // If creating or editing an appointment with no customer linked, link or save to customer book
-      if (!resolvedCustomerId && saveToBook && clientName.trim()) {
+      if (!isPersonal && !resolvedCustomerId && saveToBook && clientName.trim()) {
         const phoneDigits = (clientPhone || '').replace(/\D/g, '');
         const hasRealPhone = phoneDigits.length === 10 && !isDummyPhoneNumber(phoneDigits);
         const match = await findMatchingCustomer(
@@ -409,7 +485,7 @@ export function AppointmentForm({
             notes: '',
             tags: [],
             company_id: saveAsGlobal ? null : companyId,
-            assigned_user_id: assignedTo || null,
+            assigned_user_id: effectiveAssignedTo || null,
             is_global: saveAsGlobal,
             send_whatsapp: hasRealPhone && sendWhatsapp,
           }, currentUser?.id || null);
@@ -418,7 +494,7 @@ export function AppointmentForm({
       }
 
       // Update linked customer record (contact info and/or cross-company resolution)
-      if (resolvedCustomerId && activeLinkedCustomer) {
+      if (!isPersonal && resolvedCustomerId && activeLinkedCustomer) {
         const customerUpdates: Partial<Customer> & { id: string } = { id: resolvedCustomerId };
         let hasCustomerUpdates = false;
 
@@ -460,22 +536,26 @@ export function AppointmentForm({
         duration_minutes: duration,
         end_time: endTimeCalc,
         appointment_type: apptType,
-        client_name: clientName.trim(),
-        client_phone: clientPhone,
-        client_email: clientEmail,
+        client_name: isPersonal ? (clientName.trim() || 'Personal Appointment') : clientName.trim(),
+        client_phone: isPersonal ? '' : clientPhone,
+        client_email: isPersonal ? '' : clientEmail,
         notes: notes,
-        assigned_to: assignedTo,
+        assigned_to: effectiveAssignedTo,
         company_id: companyId,
         company_snapshot: buildCompanySnapshot(assignedComp || null) || appointment?.company_snapshot || null,
         status: status,
-        send_whatsapp: sendWhatsapp,
-        customer_id: resolvedCustomerId,
+        send_whatsapp: isPersonal ? false : sendWhatsapp,
+        customer_id: isPersonal ? null : resolvedCustomerId,
+        is_personal: isPersonal,
+        recurrence_rule: recurrenceRule,
+        recurrence_end_date: recurrenceRule !== 'none' ? (recurrenceEndDate || null) : null,
+        updateScope: isOriginallyRecurring ? updateScope : undefined,
         created_by: appointment?.created_by || currentUser?.id || null,
       }, currentUser?.id || null);
 
       setCompanyConflictCustomer(null);
 
-      if (!appointment) {
+      if (!appointment && !isPersonal) {
         const assignedProfile = profiles.find(p => p.id === assignedTo);
         const compLabel = assignedComp?.name || savedAppt.company_snapshot?.name || 'Our Office';
 
@@ -615,6 +695,28 @@ export function AppointmentForm({
               Pick a new date and time for <strong>{appointment.client_name}</strong>. Customer, company, category, and notes are pre-filled, and the status will update to <strong>Rescheduled</strong>.
             </div>
           )}
+
+          <div className={`border rounded-xl p-3.5 transition ${isPersonal ? 'bg-slate-900/5 border-slate-400' : 'bg-slate-50 border-slate-200'}`}>
+            <label className="flex items-center gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={isPersonal}
+                onChange={(e) => handleTogglePersonal(e.target.checked)}
+                className="w-4 h-4 rounded border-slate-300 text-teal-600 focus:ring-teal-500"
+              />
+              <Lock className={`w-4 h-4 shrink-0 ${isPersonal ? 'text-teal-700' : 'text-slate-400'}`} />
+              <span className="text-sm font-semibold text-slate-800">
+                Personal Appointment (Private — visible only to me)
+              </span>
+            </label>
+            {isPersonal && (
+              <div className="mt-2 ml-6 flex items-start gap-2 bg-teal-50 border border-teal-200 text-teal-900 rounded-lg px-3 py-2 text-xs leading-relaxed">
+                <span>
+                  Private to you. Does not block team time slots; customer reminders are disabled and only you will receive your normal reminder.
+                </span>
+              </div>
+            )}
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label className="block text-sm font-medium text-slate-700 mb-1">Date *</label>
@@ -659,6 +761,101 @@ export function AppointmentForm({
             )}
           </div>
 
+          <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/50 space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1 flex items-center gap-1.5">
+                  <Repeat className="w-3.5 h-3.5 text-teal-600" />
+                  Repeat
+                </label>
+                <select
+                  value={recurrenceRule}
+                  onChange={(e) => {
+                    const next = e.target.value as RecurrenceRule;
+                    setRecurrenceRule(next);
+                    if (next === 'none') {
+                      setRecurrenceEndDate('');
+                    }
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
+                >
+                  {RECURRENCE_RULES.map(r => (
+                    <option key={r.value} value={r.value}>{r.label}</option>
+                  ))}
+                </select>
+              </div>
+
+              {recurrenceRule !== 'none' && (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-sm font-medium text-slate-700">
+                      Repeat Until <span className="text-xs font-normal text-slate-400">(optional, MM/DD/YYYY)</span>
+                    </label>
+                    {recurrenceEndDate && (
+                      <button
+                        type="button"
+                        onClick={() => setRecurrenceEndDate('')}
+                        className="text-xs text-teal-600 hover:text-teal-700 font-medium"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="date"
+                    value={recurrenceEndDate}
+                    min={date}
+                    onChange={(e) => setRecurrenceEndDate(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
+                  />
+                </div>
+              )}
+            </div>
+
+            {recurrenceRule !== 'none' && recurrencePreviewDates.length > 0 && !isOriginallyRecurring && (
+              <div className="inline-flex items-center gap-1.5 text-xs font-medium bg-teal-50 text-teal-800 border border-teal-200 rounded-lg px-3 py-1.5">
+                <Repeat className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+                <span>
+                  Creates {recurrencePreviewDates.length} {recurrenceRule} occurrence{recurrencePreviewDates.length !== 1 ? 's' : ''} through{' '}
+                  {formatDateMMDDYYYY(recurrencePreviewDates[recurrencePreviewDates.length - 1])}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {isOriginallyRecurring && (
+            <div className="border border-teal-200 bg-teal-50/50 rounded-xl p-4 space-y-2.5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-teal-900">
+                <Repeat className="w-4 h-4 text-teal-600" />
+                <span>Recurring Series Options</span>
+              </div>
+              <div className="space-y-2">
+                <label className="flex items-center gap-2.5 cursor-pointer select-none text-sm text-slate-800">
+                  <input
+                    type="radio"
+                    name="updateScope"
+                    value="single"
+                    checked={updateScope === 'single'}
+                    onChange={() => setUpdateScope('single')}
+                    className="text-teal-600 focus:ring-teal-500 w-4 h-4"
+                  />
+                  <span className="font-medium">Update This Occurrence Only</span>
+                </label>
+                <label className="flex items-center gap-2.5 cursor-pointer select-none text-sm text-slate-800">
+                  <input
+                    type="radio"
+                    name="updateScope"
+                    value="future"
+                    checked={updateScope === 'future'}
+                    onChange={() => setUpdateScope('future')}
+                    className="text-teal-600 focus:ring-teal-500 w-4 h-4"
+                  />
+                  <span className="font-medium">Update This & All Future Occurrences</span>
+                </label>
+              </div>
+            </div>
+          )}
+
           <div>
             <label className="block text-sm font-medium text-slate-700 mb-1">Appointment Type *</label>
             <select
@@ -672,6 +869,28 @@ export function AppointmentForm({
             </select>
           </div>
 
+          {isPersonal ? (
+            <div className="border border-slate-200 rounded-xl p-4 space-y-2 bg-slate-50/50">
+              <div className="flex items-center justify-between">
+                <label className="text-sm font-semibold text-slate-700">Personal Event Label</label>
+                <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-200 text-slate-700">
+                  Customer optional
+                </span>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Title / Description (optional)
+                </label>
+                <input
+                  type="text"
+                  value={clientName}
+                  onChange={(e) => setClientName(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none"
+                  placeholder="e.g., Doctor's Appointment, Dentist, Errand (defaults to Personal Appointment)"
+                />
+              </div>
+            </div>
+          ) : (
           <div className="border border-slate-200 rounded-xl p-4 space-y-3">
             <div className="flex items-center justify-between">
               <label className="text-sm font-semibold text-slate-700">Client Information</label>
@@ -953,6 +1172,7 @@ export function AppointmentForm({
               </span>
             </label>
           </div>
+          )}
 
           <div>
             <label className="block text-sm font-medium text-slate-700 mb-1">Notes</label>
@@ -967,11 +1187,14 @@ export function AppointmentForm({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">Assigned Coworker *</label>
+              <label className="block text-sm font-medium text-slate-700 mb-1">
+                Assigned Coworker *{isPersonal && <span className="text-xs font-normal text-slate-400 ml-1">(locked to you)</span>}
+              </label>
               <select
-                value={assignedTo}
+                value={isPersonal ? (currentUser?.id || assignedTo) : assignedTo}
                 onChange={(e) => setAssignedTo(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
+                disabled={isPersonal}
+                className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm disabled:bg-slate-100 disabled:text-slate-600 disabled:cursor-not-allowed"
               >
                 {activeProfiles.map(p => (
                   <option key={p.id} value={p.id}>
@@ -1017,7 +1240,7 @@ export function AppointmentForm({
                 {assignedCompany.phone && <div>{assignedCompany.phone}</div>}
               </div>
             )}
-            {!assignedCompany && (
+            {!assignedCompany && !isPersonal && (
               <div className="text-xs text-amber-600 mt-1">
                 No company assigned to this appointment. Reminders will not be sent until a company is selected.
               </div>

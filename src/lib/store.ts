@@ -1,6 +1,6 @@
 import { supabase } from '@/lib/supabase';
 import { Appointment, AppointmentStatus, Profile, Company, AppointmentTypeMapping, CompanySnapshot, Task, Subtask, TaskStatusHistoryEntry, TaskActionCategory, TaskStatus, ReminderAttempt, DeliveryAlert, DeliveryFailureWithDetails, FocusSession, FocusSessionTask, Customer, CustomerRole, CUSTOMER_ROLES, SentEmailRecord } from '@/types';
-import { isDummyPhoneNumber, formatPhoneNumber, isValidEmail } from '@/lib/dateUtils';
+import { isDummyPhoneNumber, formatPhoneNumber, isValidEmail, generateRecurringOccurrenceDates } from '@/lib/dateUtils';
 
 export interface AuditEntry {
   id: string;
@@ -242,23 +242,68 @@ export async function deleteProfile(id: string, actorId: string | null): Promise
 
 // --- Appointments API ---
 
-export async function getAppointments(): Promise<Appointment[]> {
-  const { data, error } = await supabase.from('appointments').select('*');
-  if (error) throw error;
-  return (data || []) as Appointment[];
+async function resolveCurrentUserId(explicitUserId?: string | null): Promise<string | null> {
+  if (explicitUserId !== undefined) return explicitUserId;
+  try {
+    const { data } = await supabase.auth.getSession();
+    return data.session?.user?.id ?? null;
+  } catch {
+    return null;
+  }
 }
 
-export async function getAllAppointments(): Promise<Appointment[]> {
+function normalizeAppointment(row: Appointment): Appointment {
+  return {
+    ...row,
+    is_personal: Boolean(row.is_personal),
+    recurrence_rule: row.recurrence_rule ?? 'none',
+    recurrence_group_id: row.recurrence_group_id ?? null,
+    recurrence_end_date: row.recurrence_end_date ?? null,
+  };
+}
+
+export function isAppointmentVisibleToUser(
+  appt: Pick<Appointment, 'is_personal' | 'created_by' | 'assigned_to'>,
+  currentUserId: string | null | undefined,
+): boolean {
+  if (!appt.is_personal) return true;
+  if (!currentUserId) return false;
+  return appt.created_by === currentUserId || appt.assigned_to === currentUserId;
+}
+
+export function filterVisibleAppointments(
+  rows: Appointment[],
+  currentUserId: string | null | undefined,
+): Appointment[] {
+  return rows.map(normalizeAppointment).filter((appt) => isAppointmentVisibleToUser(appt, currentUserId));
+}
+
+export function isAppointmentBlockingSlot(
+  appt: Pick<Appointment, 'is_personal' | 'status'>,
+): boolean {
+  return !appt.is_personal && appt.status !== 'Cancelled';
+}
+
+export async function getAppointments(currentUserId?: string | null): Promise<Appointment[]> {
+  const uid = await resolveCurrentUserId(currentUserId);
+  const { data, error } = await supabase.from('appointments').select('*');
+  if (error) throw error;
+  return filterVisibleAppointments((data || []) as Appointment[], uid);
+}
+
+export async function getAllAppointments(currentUserId?: string | null): Promise<Appointment[]> {
+  const uid = await resolveCurrentUserId(currentUserId);
   const { data, error } = await supabase
     .from('appointments')
     .select('*')
     .order('appointment_date', { ascending: false })
     .order('start_time', { ascending: true });
   if (error) throw error;
-  return (data || []) as Appointment[];
+  return filterVisibleAppointments((data || []) as Appointment[], uid);
 }
 
-export async function getCustomerAppointments(customerId: string): Promise<Appointment[]> {
+export async function getCustomerAppointments(customerId: string, currentUserId?: string | null): Promise<Appointment[]> {
+  const uid = await resolveCurrentUserId(currentUserId);
   const { data, error } = await supabase
     .from('appointments')
     .select('*')
@@ -266,10 +311,11 @@ export async function getCustomerAppointments(customerId: string): Promise<Appoi
     .order('appointment_date', { ascending: false })
     .order('start_time', { ascending: false });
   if (error) throw error;
-  return (data || []) as Appointment[];
+  return filterVisibleAppointments((data || []) as Appointment[], uid).filter((a) => !a.is_personal);
 }
 
-export async function getAppointmentsByDateRange(startDate: string, endDate: string): Promise<Appointment[]> {
+export async function getAppointmentsByDateRange(startDate: string, endDate: string, currentUserId?: string | null): Promise<Appointment[]> {
+  const uid = await resolveCurrentUserId(currentUserId);
   const { data, error } = await supabase
     .from('appointments')
     .select('*')
@@ -277,20 +323,56 @@ export async function getAppointmentsByDateRange(startDate: string, endDate: str
     .lte('appointment_date', endDate)
     .order('start_time', { ascending: true });
   if (error) throw error;
-  return (data || []) as Appointment[];
+  return filterVisibleAppointments((data || []) as Appointment[], uid);
 }
 
-export async function getAppointmentsByDate(date: string): Promise<Appointment[]> {
+export async function getAppointmentDatesForYear(
+  year: number,
+  currentUserId?: string | null,
+): Promise<Set<string>> {
+  const uid = await resolveCurrentUserId(currentUserId);
+  const startDate = `${year}-01-01`;
+  const endDate = `${year}-12-31`;
+  const pageSize = 1000;
+  let from = 0;
+  const dates = new Set<string>();
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('appointments')
+      .select('id, appointment_date, is_personal, created_by, assigned_to, recurrence_rule, recurrence_group_id, recurrence_end_date')
+      .gte('appointment_date', startDate)
+      .lte('appointment_date', endDate)
+      .order('appointment_date', { ascending: true })
+      .range(from, from + pageSize - 1);
+    if (error) throw error;
+    const rows = (data || []) as Appointment[];
+    const visible = filterVisibleAppointments(rows, uid);
+    for (const appt of visible) {
+      if (appt.appointment_date) {
+        dates.add(appt.appointment_date);
+      }
+    }
+    if (rows.length < pageSize) break;
+    from += pageSize;
+  }
+
+  return dates;
+}
+
+export async function getAppointmentsByDate(date: string, currentUserId?: string | null): Promise<Appointment[]> {
+  const uid = await resolveCurrentUserId(currentUserId);
   const { data, error } = await supabase
     .from('appointments')
     .select('*')
     .eq('appointment_date', date)
     .order('start_time', { ascending: true });
   if (error) throw error;
-  return (data || []) as Appointment[];
+  return filterVisibleAppointments((data || []) as Appointment[], uid);
 }
 
-export async function searchAppointments(query: string): Promise<Appointment[]> {
+export async function searchAppointments(query: string, currentUserId?: string | null): Promise<Appointment[]> {
+  const uid = await resolveCurrentUserId(currentUserId);
   const q = `%${query}%`;
   const { data, error } = await supabase
     .from('appointments')
@@ -299,26 +381,123 @@ export async function searchAppointments(query: string): Promise<Appointment[]> 
     .order('appointment_date', { ascending: false })
     .limit(50);
   if (error) throw error;
-  return (data || []) as Appointment[];
+  return filterVisibleAppointments((data || []) as Appointment[], uid);
 }
 
-export async function saveAppointment(appt: Partial<Appointment> & { id?: string }, actorId: string | null): Promise<Appointment> {
-  const { company_snapshot, ...rest } = appt;
+export async function saveAppointment(appt: Partial<Appointment> & { id?: string; updateScope?: 'single' | 'future' }, actorId: string | null): Promise<Appointment> {
+  const { company_snapshot, updateScope, ...rest } = appt;
   const payload: Record<string, unknown> = { ...rest };
   if (company_snapshot !== undefined) {
     payload.company_snapshot = company_snapshot;
   }
+  if ('is_personal' in appt) {
+    payload.is_personal = Boolean(appt.is_personal);
+  }
+
+  const nowIso = new Date().toISOString();
 
   if (appt.id) {
-    const { data: existing } = await supabase
+    const { data: existing, error: fetchErr } = await supabase
       .from('appointments')
       .select('*')
       .eq('id', appt.id)
       .maybeSingle<Appointment>();
+    if (fetchErr) {
+      throw new Error(formatSupabaseError(fetchErr, 'Failed to load appointment for updating.'));
+    }
 
+    const wasRecurring = Boolean(existing?.recurrence_group_id) && (existing?.recurrence_rule || 'none').toLowerCase() !== 'none';
+    const newRule = (payload.recurrence_rule as string || 'none').toLowerCase();
+    const isNowRecurring = newRule !== 'none';
+
+    // Case A: Converting a One-Time Appointment into a Recurring Series
+    if (existing && !wasRecurring && isNowRecurring) {
+      const recurrenceGroupId = crypto.randomUUID();
+      payload.recurrence_group_id = recurrenceGroupId;
+      payload.recurrence_rule = newRule;
+      payload.recurrence_end_date = appt.recurrence_end_date || null;
+
+      const { data, error } = await supabase
+        .from('appointments')
+        .update({ ...payload, updated_at: nowIso, last_modified_by: actorId })
+        .eq('id', appt.id)
+        .select('*')
+        .maybeSingle<Appointment>();
+      if (error) throw new Error(formatSupabaseError(error, 'Failed to update appointment.'));
+      if (!data) throw new Error('Update blocked by database permissions.');
+
+      const occDates = generateRecurringOccurrenceDates(
+        data.appointment_date,
+        newRule,
+        appt.recurrence_end_date || null,
+      );
+      const futureDates = occDates.slice(1);
+      if (futureDates.length > 0) {
+        const futureRows = futureDates.map((occDate) => ({
+          ...payload,
+          appointment_date: occDate,
+          recurrence_group_id: recurrenceGroupId,
+          recurrence_rule: newRule,
+          recurrence_end_date: appt.recurrence_end_date || null,
+          is_personal: Boolean(appt.is_personal),
+          created_by: existing.created_by ?? actorId,
+          last_modified_by: actorId,
+          created_at: nowIso,
+          updated_at: nowIso,
+        }));
+        await supabase.from('appointments').insert(futureRows);
+      }
+
+      const normalized = normalizeAppointment(data);
+      await logAudit('UPDATE', 'appointments', `Converted appointment for "${normalized.client_name}" into recurring series (${newRule})`, existing as unknown as Record<string, unknown>, normalized as unknown as Record<string, unknown>, actorId);
+      return normalized;
+    }
+
+    // Case B: Editing an Already-Recurring Appointment (recurrence_group_id exists) and updateScope === 'future'
+    if (existing && existing.recurrence_group_id && updateScope === 'future') {
+      const { data: groupRows, error: groupErr } = await supabase
+        .from('appointments')
+        .select('*')
+        .eq('recurrence_group_id', existing.recurrence_group_id);
+      if (groupErr) throw new Error(formatSupabaseError(groupErr, 'Failed to load recurring series.'));
+
+      const targets = ((groupRows || []) as Appointment[]).filter((row) => isSameOrFutureOccurrence(row, existing));
+      const targetIds = targets.map((r) => r.id);
+
+      if (targetIds.length > 0) {
+        const updatePayload = {
+          ...payload,
+          updated_at: nowIso,
+          last_modified_by: actorId,
+        };
+        const futurePayload = { ...updatePayload };
+        delete futurePayload.appointment_date;
+
+        const { error: updateErr } = await supabase
+          .from('appointments')
+          .update(futurePayload)
+          .in('id', targetIds);
+        if (updateErr) throw new Error(formatSupabaseError(updateErr, 'Failed to update recurring series.'));
+      }
+
+      const { data, error } = await supabase
+        .from('appointments')
+        .update({ ...payload, updated_at: nowIso, last_modified_by: actorId })
+        .eq('id', appt.id)
+        .select('*')
+        .maybeSingle<Appointment>();
+      if (error) throw new Error(formatSupabaseError(error, 'Failed to update appointment.'));
+      if (!data) throw new Error('Update blocked by database permissions.');
+
+      const normalized = normalizeAppointment(data);
+      await logAudit('UPDATE', 'appointments', `Updated recurring appointment series for "${normalized.client_name}" (${targetIds.length} occurrence(s))`, existing as unknown as Record<string, unknown>, normalized as unknown as Record<string, unknown>, actorId);
+      return normalized;
+    }
+
+    // Default / Single update
     const { data, error } = await supabase
       .from('appointments')
-      .update({ ...payload, updated_at: new Date().toISOString(), last_modified_by: actorId })
+      .update({ ...payload, updated_at: nowIso, last_modified_by: actorId })
       .eq('id', appt.id)
       .select('*')
       .maybeSingle<Appointment>();
@@ -328,22 +507,78 @@ export async function saveAppointment(appt: Partial<Appointment> & { id?: string
     if (!data) {
       throw new Error('Update blocked by database permissions. Only the assigned coworker or an administrator can modify this appointment.');
     }
+    const normalized = normalizeAppointment(data);
     if (existing) {
-      await logAudit('UPDATE', 'appointments', `Updated appointment for "${data.client_name}"`, existing as unknown as Record<string, unknown>, data as unknown as Record<string, unknown>, actorId);
+      await logAudit('UPDATE', 'appointments', `Updated appointment for "${normalized.client_name}"`, existing as unknown as Record<string, unknown>, normalized as unknown as Record<string, unknown>, actorId);
     }
-    return data;
+    return normalized;
+  }
+
+  const recurrenceRule = (appt.recurrence_rule || 'none').toLowerCase();
+
+  if (recurrenceRule !== 'none' && appt.appointment_date) {
+    const recurrenceGroupId = appt.recurrence_group_id || crypto.randomUUID();
+    const recurrenceEndDate = appt.recurrence_end_date || null;
+    const occurrenceDates = generateRecurringOccurrenceDates(
+      appt.appointment_date,
+      recurrenceRule,
+      recurrenceEndDate,
+    );
+
+    const rows = occurrenceDates.map((occDate) => ({
+      ...payload,
+      appointment_date: occDate,
+      recurrence_rule: recurrenceRule,
+      recurrence_group_id: recurrenceGroupId,
+      recurrence_end_date: recurrenceEndDate,
+      is_personal: Boolean(appt.is_personal),
+      created_by: appt.created_by ?? actorId,
+      last_modified_by: actorId,
+      created_at: nowIso,
+      updated_at: nowIso,
+    }));
+
+    const { data, error } = await supabase
+      .from('appointments')
+      .insert(rows)
+      .select('*');
+    if (error) {
+      throw new Error(formatSupabaseError(error, 'Failed to create recurring appointments.'));
+    }
+    const inserted = ((data || []) as Appointment[]).map(normalizeAppointment);
+    inserted.sort((a, b) => (a.appointment_date < b.appointment_date ? -1 : a.appointment_date > b.appointment_date ? 1 : 0));
+    const first = inserted[0];
+    if (first) {
+      await logAudit(
+        'INSERT',
+        'appointments',
+        `Created ${inserted.length} recurring (${recurrenceRule}) appointments for "${first.client_name}"`,
+        null,
+        first as unknown as Record<string, unknown>,
+        actorId,
+      );
+    }
+    return first;
   }
 
   const { data, error } = await supabase
     .from('appointments')
-    .insert({ ...payload, created_by: actorId, last_modified_by: actorId, created_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+    .insert({
+      ...payload,
+      is_personal: Boolean(appt.is_personal),
+      created_by: appt.created_by ?? actorId,
+      last_modified_by: actorId,
+      created_at: nowIso,
+      updated_at: nowIso,
+    })
     .select('*')
     .single<Appointment>();
   if (error) {
     throw new Error(formatSupabaseError(error, 'Failed to create appointment.'));
   }
-  await logAudit('INSERT', 'appointments', `Created appointment for "${data.client_name}"`, null, data as unknown as Record<string, unknown>, actorId);
-  return data;
+  const normalized = normalizeAppointment(data);
+  await logAudit('INSERT', 'appointments', `Created appointment for "${normalized.client_name}"`, null, normalized as unknown as Record<string, unknown>, actorId);
+  return normalized;
 }
 
 export async function updateAppointmentStatus(
@@ -449,6 +684,127 @@ export async function deleteAppointment(id: string, actorId: string | null): Pro
   if (deleted) {
     await logAudit('DELETE', 'appointments', `Deleted appointment for "${deleted.client_name}"`, deleted as unknown as Record<string, unknown>, null, actorId);
   }
+}
+
+function isSameOrFutureOccurrence(
+  row: Pick<Appointment, 'id' | 'appointment_date' | 'start_time'>,
+  current: Pick<Appointment, 'id' | 'appointment_date' | 'start_time'>,
+): boolean {
+  if (row.id === current.id) return true;
+  if (row.appointment_date > current.appointment_date) return true;
+  if (row.appointment_date === current.appointment_date && row.start_time >= current.start_time) return true;
+  return false;
+}
+
+export async function deleteRecurringAppointments(
+  appt: Pick<Appointment, 'id' | 'recurrence_group_id' | 'appointment_date' | 'start_time' | 'client_name'>,
+  scope: 'single' | 'future',
+  actorId: string | null,
+): Promise<number> {
+  if (scope === 'single' || !appt.recurrence_group_id) {
+    await deleteAppointment(appt.id, actorId);
+    return 1;
+  }
+
+  const { data: groupRows, error: fetchError } = await supabase
+    .from('appointments')
+    .select('*')
+    .eq('recurrence_group_id', appt.recurrence_group_id);
+  if (fetchError) {
+    throw new Error(formatSupabaseError(fetchError, 'Failed to load recurring appointments.'));
+  }
+
+  const targets = ((groupRows || []) as Appointment[]).filter((row) => isSameOrFutureOccurrence(row, appt));
+  const targetIds = targets.map((r) => r.id);
+  if (targetIds.length === 0) {
+    await deleteAppointment(appt.id, actorId);
+    return 1;
+  }
+
+  const { error } = await supabase
+    .from('appointments')
+    .delete()
+    .in('id', targetIds);
+  if (error) {
+    throw new Error(formatSupabaseError(error, 'Failed to delete recurring appointments.'));
+  }
+
+  await logAudit(
+    'DELETE',
+    'appointments',
+    `Deleted ${targetIds.length} recurring appointment(s) for "${appt.client_name}" starting ${appt.appointment_date}`,
+    { recurrence_group_id: appt.recurrence_group_id, deleted_ids: targetIds },
+    null,
+    actorId,
+  );
+  return targetIds.length;
+}
+
+export async function cancelRecurringAppointments(
+  appt: Pick<Appointment, 'id' | 'recurrence_group_id' | 'appointment_date' | 'start_time' | 'client_name' | 'status'>,
+  scope: 'single' | 'future',
+  actorId: string | null,
+): Promise<number> {
+  if (scope === 'single' || !appt.recurrence_group_id) {
+    await updateAppointmentStatus(appt.id, 'Cancelled', actorId);
+    return 1;
+  }
+
+  const { data: groupRows, error: fetchError } = await supabase
+    .from('appointments')
+    .select('*')
+    .eq('recurrence_group_id', appt.recurrence_group_id);
+  if (fetchError) {
+    throw new Error(formatSupabaseError(fetchError, 'Failed to load recurring appointments.'));
+  }
+
+  const targets = ((groupRows || []) as Appointment[]).filter((row) => isSameOrFutureOccurrence(row, appt));
+  const targetIds = targets.map((r) => r.id);
+  if (targetIds.length === 0) {
+    await updateAppointmentStatus(appt.id, 'Cancelled', actorId);
+    return 1;
+  }
+
+  const candidates = buildStatusCandidates('Cancelled', appt.status);
+  let lastError: unknown = null;
+  let updatedCount = 0;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const candidateStatus = candidates[i];
+    const { data, error } = await supabase
+      .from('appointments')
+      .update({ status: candidateStatus, last_modified_by: actorId })
+      .in('id', targetIds)
+      .select('id');
+
+    if (error) {
+      lastError = error;
+      if (isStatusCheckConstraintError(error) && i < candidates.length - 1) {
+        continue;
+      }
+      throw new Error(formatSupabaseError(error, 'Failed to cancel recurring appointments.'));
+    }
+
+    updatedCount = (data || []).length;
+    if (updatedCount === 0) {
+      throw new Error('Update blocked by database row-level security. Only the assigned coworker or an administrator can cancel these appointments.');
+    }
+    break;
+  }
+
+  if (updatedCount === 0 && lastError) {
+    throw new Error(formatSupabaseError(lastError, 'Failed to cancel recurring appointments.'));
+  }
+
+  await logAudit(
+    'UPDATE',
+    'appointments',
+    `Cancelled ${updatedCount} recurring appointment(s) for "${appt.client_name}" starting ${appt.appointment_date}`,
+    { recurrence_group_id: appt.recurrence_group_id, target_ids: targetIds },
+    { status: 'Cancelled' },
+    actorId,
+  );
+  return updatedCount;
 }
 
 // --- Companies API ---
@@ -737,6 +1093,8 @@ export async function getDeliveryFailures(): Promise<DeliveryFailureWithDetails[
   const attemptList = (attempts || []) as ReminderAttempt[];
   const apptIds = [...new Set(attemptList.map(a => a.appointment_id).filter(Boolean))] as string[];
 
+  const uid = await resolveCurrentUserId();
+
   // Fetch appointments
   const apptMap = new Map<string, Appointment>();
   if (apptIds.length > 0) {
@@ -744,7 +1102,7 @@ export async function getDeliveryFailures(): Promise<DeliveryFailureWithDetails[
       .from('appointments')
       .select('*')
       .in('id', apptIds);
-    (appts || []).forEach((a: Appointment) => apptMap.set(a.id, a));
+    (appts || []).forEach((a: Appointment) => apptMap.set(a.id, normalizeAppointment(a)));
   }
 
   // Fetch agent profiles for all appointments
@@ -762,6 +1120,7 @@ export async function getDeliveryFailures(): Promise<DeliveryFailureWithDetails[
     const attempt = attemptList.find(a => a.id === alert.attempt_id);
     if (!attempt) return null;
     const appt = attempt.appointment_id ? apptMap.get(attempt.appointment_id) || null : null;
+    if (appt && !isAppointmentVisibleToUser(appt, uid)) return null;
     const agent = appt ? agentMap.get(appt.assigned_to) || null : null;
     return { attempt, alert, appointment: appt, agent };
   }).filter((x): x is DeliveryFailureWithDetails => x !== null);
@@ -820,14 +1179,23 @@ export async function retryFailedMessage(attemptId: string): Promise<{ success: 
     return { success: false, error: 'Could not load appointment for retry.' };
   }
 
+  const targetProfileId = appt.is_personal ? (appt.created_by || appt.assigned_to) : appt.assigned_to;
   const { data: profile } = await supabase
     .from('profiles')
     .select('full_name, email, phone')
-    .eq('id', appt.assigned_to)
+    .eq('id', targetProfileId)
     .maybeSingle<{ full_name: string; email: string; phone: string | null }>();
 
   if (!profile) {
     return { success: false, error: 'Assigned agent profile not found.' };
+  }
+
+  const isPersonal = Boolean(appt.is_personal);
+  const recipientType = isPersonal ? 'coworker' : 'client';
+  const recipientAddress = isPersonal ? (profile.phone || '') : attempt.recipient_address;
+
+  if (isPersonal && (!recipientAddress || isDummyPhoneNumber(recipientAddress))) {
+    return { success: false, error: 'Creator profile does not have a valid phone number on file.' };
   }
 
   // Call the send-reminder edge function with manual=true and parent_attempt_id
@@ -849,11 +1217,12 @@ export async function retryFailedMessage(attemptId: string): Promise<{ success: 
     body: JSON.stringify({
       manual: true,
       channel: 'sms',
-      recipient_type: 'client',
-      recipient_address: attempt.recipient_address,
+      recipient_type: recipientType,
+      recipient_address: recipientAddress,
       appointment: {
         ...appt,
-        customer_id: appt.customer_id ?? null,
+        is_personal: isPersonal,
+        customer_id: isPersonal ? null : (appt.customer_id ?? null),
       },
       profile,
       parent_attempt_id: attemptId,
@@ -867,7 +1236,7 @@ export async function retryFailedMessage(attemptId: string): Promise<{ success: 
   const result = await response.json();
 
   if (result.status === 'sent') {
-    if (!result.sent_email_logged) {
+    if (!isPersonal && !result.sent_email_logged) {
       await logCalendarSentEmail({
         customer_id: appt.customer_id ?? null,
         appointment_id: appt.id,

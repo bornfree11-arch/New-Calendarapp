@@ -42,6 +42,14 @@ export interface AppointmentTypeMapping {
 export type AppointmentType = 'Tax/Accounting' | 'ACA' | 'Medicare' | 'Life' | 'Other';
 export type AppointmentStatus = 'Scheduled' | 'Completed' | 'Cancelled' | 'No-show' | 'Rescheduled';
 export type DurationMinutes = 30 | 60 | 90 | 120;
+export type RecurrenceRule = 'none' | 'weekly' | 'monthly' | 'yearly';
+
+export const RECURRENCE_RULES: { value: RecurrenceRule; label: string }[] = [
+  { value: 'none', label: 'Does not repeat' },
+  { value: 'weekly', label: 'Weekly' },
+  { value: 'monthly', label: 'Monthly' },
+  { value: 'yearly', label: 'Yearly' },
+];
 
 export interface CompanySnapshot {
   name: string;
@@ -70,6 +78,10 @@ export interface Appointment {
   status: AppointmentStatus;
   send_whatsapp: boolean;
   customer_id: string | null;
+  is_personal: boolean;
+  recurrence_rule?: 'none' | 'weekly' | 'monthly' | 'yearly' | string | null;
+  recurrence_group_id?: string | null;
+  recurrence_end_date?: string | null;
   created_by: string | null;
   last_modified_by: string | null;
   created_at: string;

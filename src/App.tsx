@@ -31,6 +31,7 @@ import { CustomerDirectory } from '@/screens/CustomerDirectory';
 import { FocusModeWindow } from '@/screens/FocusModeWindow';
 import { AppHeader } from '@/components/AppHeader';
 import { AppSidebar } from '@/components/AppSidebar';
+import { YearSidebar } from '@/components/YearSidebar';
 import { TimerExpiredPopup } from '@/components/TimerExpiredPopup';
 import { useFocusSession } from '@/lib/useFocusSession';
 import { useAppointmentAlerts } from '@/lib/useAppointmentAlerts';
@@ -311,7 +312,14 @@ function AppContent() {
           messageFailureCount={messageFailureCount}
         />
 
-        <main className="flex-1 min-w-0">
+        <div className="flex-1 min-w-0 flex flex-col lg:flex-row items-stretch">
+          <YearSidebar
+            selectedDate={selectedDate}
+            onSelectDate={handleSelectDate}
+            dataVersion={dataVersion}
+          />
+
+          <main className="flex-1 min-w-0">
           {(focusSession.halfwayAlertTask || focusSession.completionAlertTask || upcomingAlerts.length > 0) && (
             <div className="sticky top-14 z-20">
               {focusSession.halfwayAlertTask && (
@@ -470,7 +478,8 @@ function AppContent() {
               onStatusUpdated={() => setDataVersion(v => v + 1)}
             />
           )}
-        </main>
+          </main>
+        </div>
       </div>
 
       {formState.open && formState.date && (
@@ -491,12 +500,14 @@ function AppContent() {
         <AppointmentDetails
           appointment={detailsAppointment}
           profile={profileMap.get(detailsAppointment.assigned_to)}
+          creatorProfile={profileMap.get(detailsAppointment.created_by || detailsAppointment.assigned_to)}
           company={detailsAppointment.company_id ? companyMap.get(detailsAppointment.company_id) || null : null}
           onEdit={handleEditAppointment}
           onReschedule={() => handleRescheduleAppointment(detailsAppointment)}
           onDelete={() => { setDeleteAppointment(detailsAppointment); setDetailsAppointment(null); }}
           onClose={() => setDetailsAppointment(null)}
           onCustomerLinked={() => setDataVersion(v => v + 1)}
+          onSeriesChanged={() => { setDetailsAppointment(null); setDataVersion(v => v + 1); }}
         />
       )}
 
