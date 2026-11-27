@@ -1,5 +1,5 @@
 import { Appointment, Profile } from '@/types';
-import { formatTime12, formatDateLong, parseDateISO } from '@/lib/dateUtils';
+import { formatTime12, formatDateMMDDYYYY } from '@/lib/dateUtils';
 import { AlertTriangle, X, Loader2 } from 'lucide-react';
 
 interface DeleteConfirmProps {
@@ -30,9 +30,11 @@ export function DeleteConfirmDialog({ appointment, profile, onConfirm, onCancel,
           </p>
           <div className="bg-slate-50 rounded-lg px-4 py-3 space-y-1 text-sm">
             <div className="font-medium text-slate-800">{appointment.client_name}</div>
-            <div className="text-slate-500">{appointment.appointment_type}</div>
             <div className="text-slate-500">
-              {formatDateLong(parseDateISO(appointment.appointment_date))}
+              {appointment.title ? `${appointment.title} · ${appointment.appointment_type}` : appointment.appointment_type}
+            </div>
+            <div className="text-slate-500">
+              {formatDateMMDDYYYY(appointment.appointment_date)}
             </div>
             <div className="text-slate-500">
               {formatTime12(appointment.start_time)} – {formatTime12(appointment.end_time)}

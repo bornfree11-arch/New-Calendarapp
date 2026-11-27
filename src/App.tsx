@@ -37,10 +37,13 @@ import { useFocusSession } from '@/lib/useFocusSession';
 import { useAppointmentAlerts } from '@/lib/useAppointmentAlerts';
 import { getNotificationPermission, requestNotificationPermission } from '@/lib/alerts';
 import { addDays, parseDateISO, formatDateISO, formatTime12, isEmbedded } from '@/lib/dateUtils';
+import { parsePublicBookingRoute } from '@/lib/bookingUtils';
+import { PublicBookingPage } from '@/screens/PublicBookingPage';
+import { PublicManagePage } from '@/screens/PublicManagePage';
 import { Loader2, Clock, VolumeX, BellRing, X } from 'lucide-react';
 
 type View = 'monthly' | 'daily' | 'allAppointments' | 'tasks';
-type Modal = 'search' | 'userManagement' | 'companyManagement' | 'customerDirectory' | 'auditLog' | 'exportCSV' | 'reminderStatus' | 'taskDetails' | 'messageStatus' | null;
+type Modal = 'search' | 'userManagement' | 'companyManagement' | 'settings' | 'customerDirectory' | 'auditLog' | 'exportCSV' | 'reminderStatus' | 'taskDetails' | 'messageStatus' | null;
 
 function AppContent() {
   const { profile, loading, passwordRecovery, clearPasswordRecovery, signOut } = useAuth();
@@ -306,6 +309,7 @@ function AppContent() {
           onOpenSearch={() => setModal('search')}
           onOpenUserManagement={() => setModal('userManagement')}
           onOpenCompanyManagement={() => setModal('companyManagement')}
+          onOpenSettings={() => setModal('settings')}
           onOpenAuditLog={() => setModal('auditLog')}
           onOpenReminderStatus={() => setModal('reminderStatus')}
           onOpenExport={() => setModal('exportCSV')}
@@ -533,8 +537,13 @@ function AppContent() {
         <UserManagement onClose={() => setModal(null)} onDataChange={() => setDataVersion(v => v + 1)} />
       )}
 
-      {modal === 'companyManagement' && profile.role === 'admin' && (
-        <CompanyManagement onClose={() => setModal(null)} onDataChange={() => setDataVersion(v => v + 1)} />
+      {(modal === 'companyManagement' || modal === 'settings') && profile.role === 'admin' && (
+        <CompanyManagement
+          key={modal}
+          initialTab={modal === 'settings' ? 'booking' : 'companies'}
+          onClose={() => setModal(null)}
+          onDataChange={() => setDataVersion(v => v + 1)}
+        />
       )}
 
       {modal === 'customerDirectory' && (
@@ -596,6 +605,37 @@ function AppContent() {
 }
 
 function App() {
+  const publicRoute =
+    typeof window !== 'undefined'
+      ? parsePublicBookingRoute(window.location.pathname, window.location.search)
+      : null;
+
+  useEffect(() => {
+    if (publicRoute?.isEmbed) {
+      document.documentElement.classList.add('is-embedded');
+      document.body.classList.add('is-embedded');
+    }
+  }, [publicRoute?.isEmbed]);
+
+  if (publicRoute?.mode === 'book') {
+    return (
+      <PublicBookingPage
+        companySlug={publicRoute.companySlug}
+        invalidSlug={publicRoute.invalidSlug}
+        isEmbed={publicRoute.isEmbed}
+      />
+    );
+  }
+
+  if (publicRoute?.mode === 'manage') {
+    return (
+      <PublicManagePage
+        token={publicRoute.token}
+        isEmbed={publicRoute.isEmbed}
+      />
+    );
+  }
+
   return (
     <AuthProvider>
       <AppContent />

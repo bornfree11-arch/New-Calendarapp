@@ -9,3 +9,7 @@ entrypoint = "./functions/upload-logo/index.ts"
 [functions.bird-webhook]
 verify_jwt = false
 entrypoint = "./functions/bird-webhook/index.ts"
+
+[functions.public-booking-notify]
+verify_jwt = false
+entrypoint = "./functions/public-booking-notify/index.ts"

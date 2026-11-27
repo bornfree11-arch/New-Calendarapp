@@ -8,6 +8,7 @@ export const MONTH_NAMES_SHORT = [
   'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
 ];
 
+export const DAY_NAMES_FULL = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 export const DAY_NAMES_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 export const DAY_NAMES_MIN = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 
@@ -53,13 +54,37 @@ export function addMonths(date: Date, months: number): Date {
   return result;
 }
 
+export function normalizeTimeToHHmm(timeStr?: string | null, fallback = '09:00'): string {
+  if (!timeStr) return fallback;
+  const parts = timeStr.trim().split(':');
+  if (parts.length < 2) return fallback;
+  const h = Number(parts[0]);
+  const m = Number(parts[1]);
+  if (Number.isNaN(h) || Number.isNaN(m) || h < 0 || h > 23 || m < 0 || m > 59) return fallback;
+  return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}`;
+}
+
 export function formatTime12(timeStr: string): string {
-  // timeStr format: "HH:MM:SS"
-  const [h, m] = timeStr.split(':').map(Number);
+  if (!timeStr) return '';
+  const parts = timeStr.split(':').map(Number);
+  const h = Number.isFinite(parts[0]) ? parts[0] : 0;
+  const m = Number.isFinite(parts[1]) ? parts[1] : 0;
   const period = h >= 12 ? 'PM' : 'AM';
   const hour12 = h === 0 ? 12 : h > 12 ? h - 12 : h;
   return `${hour12}:${m.toString().padStart(2, '0')} ${period}`;
 }
+
+export const AVAILABILITY_TIME_OPTIONS: { value: string; label: string }[] = (() => {
+  const opts: { value: string; label: string }[] = [];
+  for (let h = 6; h <= 21; h++) {
+    for (let m = 0; m < 60; m += 15) {
+      if (h === 21 && m > 0) break;
+      const val = `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}`;
+      opts.push({ value: val, label: formatTime12(val) });
+    }
+  }
+  return opts;
+})();
 
 export function formatDateLong(date: Date): string {
   return `${MONTH_NAMES[date.getMonth()]} ${date.getDate()}, ${date.getFullYear()}`;

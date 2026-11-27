@@ -15,6 +15,8 @@ import {
   Clock,
   ChevronDown,
   ChevronUp,
+  MapPin,
+  Phone,
 } from 'lucide-react';
 
 interface CustomerHistoryModalProps {
@@ -302,8 +304,21 @@ export function CustomerHistoryModal({
                             <Calendar className="w-4 h-4" />
                           </span>
                           <span className="text-sm font-semibold text-slate-800">
-                            {appt.appointment_type} Appointment
+                            {appt.title ? `${appt.title} · ${appt.appointment_type}` : `${appt.appointment_type} Appointment`}
                           </span>
+                          {!appt.is_personal && (
+                            appt.meeting_type === 'phone' ? (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full border bg-sky-50 text-sky-700 border-sky-200">
+                                <Phone className="w-3 h-3" />
+                                Phone
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full border bg-emerald-50 text-emerald-700 border-emerald-200">
+                                <MapPin className="w-3 h-3" />
+                                In-Person
+                              </span>
+                            )
+                          )}
                           <span
                             className={`text-[11px] font-medium px-2 py-0.5 rounded border ${SOURCE_BADGE_STYLES[item.source]}`}
                           >

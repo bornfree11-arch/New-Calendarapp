@@ -26,6 +26,7 @@ import {
   History,
   Lock,
   Repeat,
+  MapPin,
 } from 'lucide-react';
 
 interface AllAppointmentsViewProps {
@@ -206,6 +207,7 @@ export function AllAppointmentsView({
           (digits.length >= 2 && phoneDigits.includes(digits)) ||
           compName.includes(q) ||
           coworkerName.includes(q) ||
+          (appt.title || '').toLowerCase().includes(q) ||
           (appt.appointment_type || '').toLowerCase().includes(q)
         );
       });
@@ -480,6 +482,19 @@ export function AllAppointmentsView({
                               Personal
                             </span>
                           )}
+                          {!appt.is_personal && (
+                            appt.meeting_type === 'phone' ? (
+                              <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 bg-sky-50 text-sky-700 border border-sky-200 rounded-full font-semibold">
+                                <Phone className="w-3 h-3" />
+                                Phone
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full font-semibold">
+                                <MapPin className="w-3 h-3" />
+                                In-Person
+                              </span>
+                            )
+                          )}
                           {formatRecurrenceLabel(appt.recurrence_rule) && (
                             <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 bg-teal-50 text-teal-700 border border-teal-200 rounded-full font-medium">
                               <Repeat className="w-3 h-3" />
@@ -487,7 +502,7 @@ export function AllAppointmentsView({
                             </span>
                           )}
                           <span className="text-xs px-2 py-0.5 bg-slate-100 text-slate-600 rounded font-medium">
-                            {appt.appointment_type}
+                            {appt.title ? `${appt.title} · ${appt.appointment_type}` : appt.appointment_type}
                           </span>
                           <span className={`text-xs px-2 py-0.5 rounded border font-medium ${statusBadge}`}>
                             {statusLabel}

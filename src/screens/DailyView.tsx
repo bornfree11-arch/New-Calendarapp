@@ -3,12 +3,12 @@ import { useAuth } from '@/context/AuthContext';
 import { getProfiles, getAppointmentsByDate, getTasks } from '@/lib/store';
 import { Appointment, Profile, AppointmentStatus, isLightColor, Task, TaskStatus } from '@/types';
 import {
+  DAY_NAMES_FULL,
   formatDateISO,
+  formatDateMMDDYYYY,
   formatTime12,
-  formatDateMedium,
   formatRecurrenceLabel,
   addDays,
-  parseDateISO,
   isEmbedded,
   isToday,
 } from '@/lib/dateUtils';
@@ -23,6 +23,8 @@ import {
   Plus,
   Lock,
   Repeat,
+  MapPin,
+  Phone,
 } from 'lucide-react';
 
 interface DailyViewProps {
@@ -176,8 +178,18 @@ export function DailyView({
     return { apptLane: apptLaneMap, laneCount: Math.max(lanes.length, 1) };
   }, [appointments]);
 
-  function getApptsStartingAt(slotTime: string): Appointment[] {
-    return appointments.filter(a => a.start_time === slotTime);
+  function toMinutes(timeStr: string): number {
+    const [h, m] = timeStr.split(':').map(Number);
+    return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+  }
+
+  function getApptsStartingInSlot(slotTime: string): Appointment[] {
+    const slotMins = toMinutes(slotTime);
+    const nextSlotMins = slotMins + 30;
+    return appointments.filter((a) => {
+      const m = toMinutes(a.start_time);
+      return m >= slotMins && m < nextSlotMins;
+    });
   }
 
   function getApptsAtSlot(slotTime: string): Appointment[] {
@@ -186,9 +198,14 @@ export function DailyView({
     );
   }
 
+  function getApptTopOffset(appt: Appointment, slotTime: string): number {
+    const diffMins = Math.max(0, toMinutes(appt.start_time) - toMinutes(slotTime));
+    return Math.round((diffMins / 30) * 48);
+  }
+
   function getApptHeight(appt: Appointment): number {
     const slots = appt.duration_minutes / 30;
-    return slots * 48;
+    return Math.max(Math.round(slots * 48), 44);
   }
 
   const embedded = isEmbedded();
@@ -234,12 +251,7 @@ export function DailyView({
                     </button>
                     <div className="text-center min-w-0 px-1">
                       <div className="text-sm sm:text-base md:text-lg font-semibold text-slate-800 leading-tight truncate">
-                        {date.toLocaleDateString('en-US', {
-                          weekday: 'long',
-                          month: 'long',
-                          day: 'numeric',
-                          year: 'numeric',
-                        })}
+                        {DAY_NAMES_FULL[date.getDay()]}, {formatDateMMDDYYYY(date)}
                       </div>
                       <div className="text-xs sm:text-sm text-slate-500 tabular-nums">
                         {appointments.filter(a => a.status !== 'Cancelled').length} appointment{appointments.filter(a => a.status !== 'Cancelled').length !== 1 ? 's' : ''} today
@@ -291,7 +303,7 @@ export function DailyView({
               ) : (
                 <div className="relative">
                   {timeSlots.map((slot) => {
-                    const startingAppts = getApptsStartingAt(slot.time);
+                    const startingAppts = getApptsStartingInSlot(slot.time);
                     const occupyingAppts = getApptsAtSlot(slot.time);
                     const slotOccupied = occupyingAppts.some(a => !a.is_personal);
                     return (
@@ -315,6 +327,7 @@ export function DailyView({
                                 key={appt.id}
                                 appt={appt}
                                 profile={profileMap.get(appt.assigned_to)}
+                                topOffset={getApptTopOffset(appt, slot.time)}
                                 height={getApptHeight(appt)}
                                 lane={apptLane.get(appt.id) || 0}
                                 laneCount={laneCount}
@@ -413,7 +426,7 @@ interface TaskPanelItemProps {
 function TaskPanelItem({ task, overdue, onTaskClick }: TaskPanelItemProps) {
   const titleColor = overdue ? 'text-red-600' : 'text-slate-800';
   const dateColor = overdue ? 'text-red-500 font-medium' : 'text-slate-400';
-  const dueDateLabel = task.due_date ? formatDateMedium(parseDateISO(task.due_date)) : '';
+  const dueDateLabel = task.due_date ? formatDateMMDDYYYY(task.due_date) : '';
 
   return (
     <button
@@ -450,13 +463,14 @@ function TaskPanelItem({ task, overdue, onTaskClick }: TaskPanelItemProps) {
 interface AppointmentBlockProps {
   appt: Appointment;
   profile?: Profile;
+  topOffset: number;
   height: number;
   lane: number;
   laneCount: number;
   onClick: () => void;
 }
 
-function AppointmentBlock({ appt, profile, height, lane, laneCount, onClick }: AppointmentBlockProps) {
+function AppointmentBlock({ appt, profile, topOffset, height, lane, laneCount, onClick }: AppointmentBlockProps) {
   const color = profile?.calendar_color || '#6B7B8D';
   const widthPercent = 100 / laneCount;
   const light = isLightColor(color);
@@ -466,6 +480,10 @@ function AppointmentBlock({ appt, profile, height, lane, laneCount, onClick }: A
   const dotColor = light ? 'bg-slate-400/60' : 'bg-white/70';
 
   const recurrenceLabel = formatRecurrenceLabel(appt.recurrence_rule);
+  const isPhone = appt.meeting_type === 'phone';
+  const subtitle = appt.is_personal
+    ? `Personal · ${appt.appointment_type}`
+    : (appt.title || appt.appointment_type);
 
   return (
     <button
@@ -474,8 +492,9 @@ function AppointmentBlock({ appt, profile, height, lane, laneCount, onClick }: A
         e.stopPropagation();
         onClick();
       }}
-      className={`absolute rounded-lg shadow-sm px-3 py-2 text-left overflow-hidden transition hover:shadow-md hover:brightness-95 ${STATUS_BORDER[appt.status]}`}
+      className={`absolute rounded-lg shadow-sm px-3 py-1.5 text-left overflow-hidden transition hover:shadow-md hover:brightness-95 ${STATUS_BORDER[appt.status]}`}
       style={{
+        top: `${topOffset}px`,
         height: `${height - 2}px`,
         left: `${lane * widthPercent}%`,
         width: `${widthPercent}%`,
@@ -483,30 +502,48 @@ function AppointmentBlock({ appt, profile, height, lane, laneCount, onClick }: A
         zIndex: 1,
       }}
     >
-      <div className={`font-semibold text-sm ${textColor} truncate flex items-center gap-1`}>
-        {appt.is_personal && <Lock className="w-3.5 h-3.5 shrink-0 opacity-90" />}
-        {recurrenceLabel && (
-          <span title={`Repeats ${recurrenceLabel}`} className="inline-flex shrink-0 opacity-90">
-            <Repeat className="w-3 h-3" />
+      <div className="flex items-center justify-between gap-1.5">
+        <div className={`font-semibold text-sm ${textColor} truncate flex items-center gap-1 min-w-0`}>
+          {appt.is_personal && <Lock className="w-3.5 h-3.5 shrink-0 opacity-90" />}
+          {recurrenceLabel && (
+            <span title={`Repeats ${recurrenceLabel}`} className="inline-flex shrink-0 opacity-90">
+              <Repeat className="w-3 h-3" />
+            </span>
+          )}
+          <span className="truncate">{appt.client_name}</span>
+        </div>
+        {!appt.is_personal && (
+          <span
+            className={`inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-full shrink-0 border shadow-xs ${
+              isPhone
+                ? 'bg-sky-50 text-sky-800 border-sky-200'
+                : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+            }`}
+          >
+            {isPhone ? <Phone className="w-2.5 h-2.5" /> : <MapPin className="w-2.5 h-2.5" />}
+            <span>{isPhone ? 'Phone' : 'In-Person'}</span>
           </span>
         )}
-        <span className="truncate">{appt.client_name}</span>
       </div>
       <div className={`text-xs ${subTextColor} truncate`}>
-        {appt.is_personal ? `Personal · ${appt.appointment_type}` : appt.appointment_type}
+        {subtitle}
         {recurrenceLabel ? ` · ${recurrenceLabel}` : ''}
       </div>
-      <div className={`text-xs ${faintTextColor} flex items-center gap-1 mt-0.5`}>
-        <Clock className="w-3 h-3" />
-        {formatTime12(appt.start_time)} – {formatTime12(appt.end_time)}
-      </div>
-      {profile && (
+      {height >= 58 && (
+        <div className={`text-xs ${faintTextColor} flex items-center gap-1 mt-0.5`}>
+          <Clock className="w-3 h-3" />
+          {formatTime12(appt.start_time)} – {formatTime12(appt.end_time)}
+        </div>
+      )}
+      {height >= 80 && profile && (
         <div className="text-xs mt-0.5 flex items-center gap-1">
           <div className={`w-2 h-2 rounded-full ${dotColor}`} />
           <span className={`${subTextColor} truncate`}>{profile.full_name}</span>
         </div>
       )}
-      <div className={`text-xs ${faintTextColor} mt-0.5`}>{appt.status}</div>
+      {height >= 100 && (
+        <div className={`text-xs ${faintTextColor} mt-0.5`}>{appt.status}</div>
+      )}
     </button>
   );
 }

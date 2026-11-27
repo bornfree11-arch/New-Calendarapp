@@ -3,15 +3,18 @@ import { getCompanies, saveCompany, getTypeMappings, updateTypeMapping } from '@
 import { useAuth } from '@/context/AuthContext';
 import { Company, AppointmentTypeMapping, APPOINTMENT_TYPES } from '@/types';
 import { formatPhoneNumber, isValidPhoneNumber } from '@/lib/dateUtils';
-import { X, Plus, Pencil, Building2, Ban, CheckCircle2, AlertTriangle, Loader2 } from 'lucide-react';
+import { BookingSettingsTab } from '@/components/BookingSettingsTab';
+import { X, Plus, Pencil, Building2, Ban, CheckCircle2, AlertTriangle, Loader2, CalendarClock } from 'lucide-react';
 
 interface CompanyManagementProps {
   onClose: () => void;
   onDataChange?: () => void;
+  initialTab?: 'companies' | 'booking';
 }
 
-export function CompanyManagement({ onClose, onDataChange }: CompanyManagementProps) {
+export function CompanyManagement({ onClose, onDataChange, initialTab = 'companies' }: CompanyManagementProps) {
   const { profile: currentUser } = useAuth();
+  const [activeTab, setActiveTab] = useState<'companies' | 'booking'>(initialTab);
   const [companies, setCompanies] = useState<Company[]>([]);
   const [mappings, setMappings] = useState<AppointmentTypeMapping[]>([]);
   const [loading, setLoading] = useState(true);
@@ -68,22 +71,57 @@ export function CompanyManagement({ onClose, onDataChange }: CompanyManagementPr
   );
 
   return (
-    <div className="fixed inset-0 bg-black/40 z-50 flex items-start justify-center p-4 pt-10 overflow-y-auto">
-      <div className="bg-white rounded-2xl shadow-2xl max-w-3xl w-full my-4 max-h-[90vh] flex flex-col">
+    <div className="fixed inset-0 bg-black/40 z-50 flex items-start justify-center p-4 pt-8 overflow-y-auto">
+      <div className={`bg-white rounded-2xl shadow-2xl w-full my-4 max-h-[90vh] flex flex-col transition-all ${
+        activeTab === 'booking' ? 'max-w-4xl' : 'max-w-3xl'
+      }`}>
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200">
-          <h2 className="text-lg font-semibold text-slate-800">Company Management</h2>
+          <div>
+            <h2 className="text-lg font-semibold text-slate-800">
+              {activeTab === 'booking' ? 'Settings — Services & Booking Hours' : 'Company Management'}
+            </h2>
+          </div>
           <div className="flex items-center gap-2">
-            <button
-              onClick={() => setShowAddForm(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white text-sm font-medium rounded-lg transition"
-            >
-              <Plus className="w-4 h-4" />
-              Add Company
-            </button>
+            {activeTab === 'companies' && (
+              <button
+                onClick={() => setShowAddForm(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white text-sm font-medium rounded-lg transition"
+              >
+                <Plus className="w-4 h-4" />
+                Add Company
+              </button>
+            )}
             <button onClick={onClose} className="p-1.5 hover:bg-slate-100 rounded-lg transition">
               <X className="w-5 h-5 text-slate-500" />
             </button>
           </div>
+        </div>
+
+        <div className="px-6 pt-3 border-b border-slate-200 bg-slate-50/70 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('companies')}
+            className={`flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-t-lg border-b-2 transition whitespace-nowrap ${
+              activeTab === 'companies'
+                ? 'border-teal-600 text-teal-800 bg-white'
+                : 'border-transparent text-slate-500 hover:text-slate-700 hover:bg-white/60'
+            }`}
+          >
+            <Building2 className="w-3.5 h-3.5" />
+            Companies &amp; Mappings
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('booking')}
+            className={`flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-t-lg border-b-2 transition whitespace-nowrap ${
+              activeTab === 'booking'
+                ? 'border-teal-600 text-teal-800 bg-sky-50/80'
+                : 'border-transparent text-slate-500 hover:text-slate-700 hover:bg-white/60'
+            }`}
+          >
+            <CalendarClock className="w-3.5 h-3.5" />
+            Services &amp; Booking Hours
+          </button>
         </div>
 
         {error && (
@@ -92,7 +130,7 @@ export function CompanyManagement({ onClose, onDataChange }: CompanyManagementPr
           </div>
         )}
 
-        {unassignedTypes.length > 0 && !loading && (
+        {activeTab === 'companies' && unassignedTypes.length > 0 && !loading && (
           <div className="mx-6 mt-4 bg-amber-50 border border-amber-300 rounded-xl p-4 flex items-start gap-2">
             <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
             <div className="text-sm text-amber-800">
@@ -111,6 +149,13 @@ export function CompanyManagement({ onClose, onDataChange }: CompanyManagementPr
               <Loader2 className="w-5 h-5 animate-spin" />
               Loading...
             </div>
+          ) : activeTab === 'booking' ? (
+            <BookingSettingsTab
+              companies={companies}
+              actorId={currentUser?.id || null}
+              defaultCompanyId={currentUser?.default_company_id}
+              onDataChange={onDataChange}
+            />
           ) : (
             <>
               <div>

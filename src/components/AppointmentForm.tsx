@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useAuth } from '@/context/AuthContext';
-import { saveAppointment, getAppointmentsByDate, getAppointmentsByDateRange, searchAppointments, searchCustomers, buildCompanySnapshot, findMatchingCustomer, saveCustomer, getCustomerById, logCalendarSentEmail, isAppointmentBlockingSlot } from '@/lib/store';
+import { saveAppointment, getAppointmentsByDate, getAppointmentsByDateRange, searchAppointments, searchCustomers, buildCompanySnapshot, findMatchingCustomer, saveCustomer, getCustomerById, logCalendarSentEmail, isAppointmentBlockingSlot, getBookingServices } from '@/lib/store';
 import {
   Appointment,
   Profile,
@@ -9,8 +9,9 @@ import {
   AppointmentTypeMapping,
   AppointmentType,
   AppointmentStatus,
-  DurationMinutes,
   RecurrenceRule,
+  BookingService,
+  MeetingType,
   APPOINTMENT_TYPES,
   APPOINTMENT_STATUSES,
   DURATIONS,
@@ -27,7 +28,7 @@ import {
   isDummyPhoneNumber,
   generateRecurringOccurrenceDates,
 } from '@/lib/dateUtils';
-import { X, Save, AlertTriangle, Search, Loader2, MessageCircle, Users, BookUser, Globe, CalendarClock, Lock, Repeat } from 'lucide-react';
+import { X, Save, AlertTriangle, Search, Loader2, MessageCircle, Users, BookUser, Globe, CalendarClock, Lock, Repeat, MapPin, Phone, Briefcase } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 
 interface AppointmentFormProps {
@@ -49,6 +50,16 @@ interface OverlapWarning {
   end_time: string;
   overlap_start: string;
   overlap_end: string;
+}
+
+function suggestAppointmentTypeFromService(serviceName: string, fallback: AppointmentType): AppointmentType {
+  const lower = serviceName.toLowerCase();
+  if (lower.includes('tax')) return 'Tax/Accounting';
+  if (lower.includes('medicare')) return 'Medicare';
+  if (lower.includes('aca')) return 'ACA';
+  if (lower.includes('life') || lower.includes('insurance')) return 'Life';
+  if (lower.includes('notary') || lower.includes('llc') || lower.includes('business') || lower.includes('document')) return 'Other';
+  return fallback;
 }
 
 export function AppointmentForm({
@@ -91,7 +102,17 @@ export function AppointmentForm({
 
   const [date, setDate] = useState(defaultDateISO);
   const [startTime, setStartTime] = useState(appointment?.start_time || initialStartTime || '09:00:00');
-  const [duration, setDuration] = useState<DurationMinutes>(appointment?.duration_minutes || 30);
+  const [duration, setDuration] = useState<number>(appointment?.duration_minutes || 30);
+  const [customDurationMode, setCustomDurationMode] = useState<boolean>(() =>
+    Boolean(appointment?.duration_minutes && !DURATIONS.includes(appointment.duration_minutes))
+  );
+  const [serviceId, setServiceId] = useState<string | null>(appointment?.service_id || null);
+  const [title, setTitle] = useState<string>(appointment?.title || '');
+  const [meetingType, setMeetingType] = useState<MeetingType>(
+    appointment?.meeting_type === 'phone' ? 'phone' : 'in_person'
+  );
+  const [bookingServices, setBookingServices] = useState<BookingService[]>([]);
+  const [servicesLoading, setServicesLoading] = useState(false);
   const [apptType, setApptType] = useState<AppointmentType>(appointment?.appointment_type || 'Tax/Accounting');
   const [clientName, setClientName] = useState(appointment?.client_name || '');
   const [clientPhone, setClientPhone] = useState(appointment?.client_phone || '');
@@ -164,14 +185,17 @@ export function AppointmentForm({
   const timeSlotOptions = useMemo(() => {
     const slots: string[] = [];
     for (let h = 7; h <= 18; h++) {
-      for (let m = 0; m < 60; m += 30) {
-        if (h === 19 && m > 0) break;
+      for (let m = 0; m < 60; m += 15) {
         if (h === 18 && m > 30) break;
         slots.push(`${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:00`);
       }
     }
+    if (startTime && !slots.includes(startTime)) {
+      slots.push(startTime);
+      slots.sort();
+    }
     return slots;
-  }, []);
+  }, [startTime]);
 
   const endTime = useMemo(() => calculateEndTime(startTime, duration), [startTime, duration]);
 
@@ -180,6 +204,54 @@ export function AppointmentForm({
       setCompanyId(getEmployeeDefaultCompanyId(assignedTo));
     }
   }, [appointment, assignedTo, companyManuallyChanged, getEmployeeDefaultCompanyId]);
+
+  useEffect(() => {
+    if (!companyId) {
+      setBookingServices([]);
+      return;
+    }
+    let active = true;
+    setServicesLoading(true);
+    getBookingServices(companyId, false)
+      .then((list) => {
+        if (!active) return;
+        setBookingServices(list);
+      })
+      .catch(() => {
+        if (active) setBookingServices([]);
+      })
+      .finally(() => {
+        if (active) setServicesLoading(false);
+      });
+    return () => { active = false; };
+  }, [companyId]);
+
+  const visibleServices = useMemo(() => {
+    return bookingServices.filter((s) => s.is_active || s.id === serviceId);
+  }, [bookingServices, serviceId]);
+
+  const selectedService = useMemo(() => {
+    return bookingServices.find((s) => s.id === serviceId) || null;
+  }, [bookingServices, serviceId]);
+
+  function handleSelectService(nextServiceId: string) {
+    if (!nextServiceId) {
+      setServiceId(null);
+      return;
+    }
+    const svc = bookingServices.find((s) => s.id === nextServiceId);
+    if (!svc) return;
+    setServiceId(svc.id);
+    setTitle(svc.name);
+    setDuration(svc.duration_minutes);
+    setCustomDurationMode(!DURATIONS.includes(svc.duration_minutes));
+    setApptType((prev) => suggestAppointmentTypeFromService(svc.name, prev));
+    if (svc.allowed_format === 'in_person') {
+      setMeetingType('in_person');
+    } else if (svc.allowed_format === 'phone') {
+      setMeetingType('phone');
+    }
+  }
 
   useEffect(() => {
     if (!appointment?.customer_id) return;
@@ -377,6 +449,10 @@ export function AppointmentForm({
       }
       const effectiveAssignedTo = isPersonal ? (currentUser?.id || assignedTo) : assignedTo;
       if (!effectiveAssignedTo) { setError('Please assign a coworker.'); return; }
+      if (!Number.isFinite(duration) || duration < 5 || duration > 480) {
+        setError('Duration must be between 5 and 480 minutes.');
+        return;
+      }
 
       const endTimeCalc = calculateEndTime(startTime, duration);
       if (endTimeCalc > '19:00:00') {
@@ -536,6 +612,10 @@ export function AppointmentForm({
         duration_minutes: duration,
         end_time: endTimeCalc,
         appointment_type: apptType,
+        service_id: isPersonal ? null : (serviceId || null),
+        title: isPersonal ? null : (title.trim() || null),
+        meeting_type: isPersonal ? 'in_person' : meetingType,
+        booking_source: appointment?.booking_source || 'internal',
         client_name: isPersonal ? (clientName.trim() || 'Personal Appointment') : clientName.trim(),
         client_phone: isPersonal ? '' : clientPhone,
         client_email: isPersonal ? '' : clientEmail,
@@ -555,34 +635,43 @@ export function AppointmentForm({
 
       setCompanyConflictCustomer(null);
 
-      if (!appointment && !isPersonal) {
+      const isManualReschedule = Boolean(appointment && rescheduleMode);
+      if ((!appointment || isManualReschedule) && !isPersonal) {
         const assignedProfile = profiles.find(p => p.id === assignedTo);
         const compLabel = assignedComp?.name || savedAppt.company_snapshot?.name || 'Our Office';
+        const appOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+        const emailApptPayload = {
+          id: savedAppt.id,
+          appointment_date: savedAppt.appointment_date,
+          start_time: savedAppt.start_time,
+          end_time: savedAppt.end_time,
+          appointment_type: savedAppt.appointment_type,
+          title: savedAppt.title ?? null,
+          meeting_type: savedAppt.meeting_type ?? 'in_person',
+          booking_source: savedAppt.booking_source ?? 'internal',
+          manage_token: savedAppt.manage_token ?? null,
+          client_name: savedAppt.client_name,
+          client_phone: savedAppt.client_phone,
+          client_email: savedAppt.client_email,
+          notes: savedAppt.notes,
+          assigned_to: savedAppt.assigned_to,
+          customer_id: savedAppt.customer_id ?? null,
+          company_id: savedAppt.company_id ?? null,
+          company_snapshot: savedAppt.company_snapshot,
+        };
 
-        // Send confirmation email if client email is on file
-        if (clientEmail && date !== formatDateISO(new Date())) {
+        // Send confirmation or reschedule email if client email is on file
+        if (clientEmail && (isManualReschedule || date !== formatDateISO(new Date()))) {
           try {
             const { data: emailRes } = await supabase.functions.invoke('send-reminder', {
               method: 'POST',
               body: JSON.stringify({
                 manual: true,
+                reschedule: isManualReschedule,
+                app_origin: appOrigin,
                 recipient_type: 'client',
                 recipient_address: clientEmail,
-                appointment: {
-                  id: savedAppt.id,
-                  appointment_date: savedAppt.appointment_date,
-                  start_time: savedAppt.start_time,
-                  end_time: savedAppt.end_time,
-                  appointment_type: savedAppt.appointment_type,
-                  client_name: savedAppt.client_name,
-                  client_phone: savedAppt.client_phone,
-                  client_email: savedAppt.client_email,
-                  notes: savedAppt.notes,
-                  assigned_to: savedAppt.assigned_to,
-                  customer_id: savedAppt.customer_id ?? null,
-                  company_id: savedAppt.company_id ?? null,
-                  company_snapshot: savedAppt.company_snapshot,
-                },
+                appointment: emailApptPayload,
                 profile: assignedProfile
                   ? { full_name: assignedProfile.full_name, email: assignedProfile.email }
                   : null,
@@ -596,8 +685,10 @@ export function AppointmentForm({
                 recipient_email: clientEmail,
                 recipient_phone: clientPhone || null,
                 recipient_name: savedAppt.client_name,
-                subject: `Appointment Confirmation – ${compLabel}`,
-                body: `Appointment confirmation email sent to ${savedAppt.client_name} (${clientEmail}) for ${formatDateMMDDYYYY(savedAppt.appointment_date)} at ${formatTime12(savedAppt.start_time)}.`,
+                subject: isManualReschedule
+                  ? `Appointment Rescheduled – ${compLabel}`
+                  : `Appointment Confirmation – ${compLabel}`,
+                body: `Appointment ${isManualReschedule ? 'reschedule' : 'confirmation'} email sent to ${savedAppt.client_name} (${clientEmail}) for ${formatDateMMDDYYYY(savedAppt.appointment_date)} at ${formatTime12(savedAppt.start_time)}.`,
                 status: 'sent',
               });
             }
@@ -606,8 +697,8 @@ export function AppointmentForm({
           }
         }
 
-        // Automatically send SMS confirmation to client via Bird API
-        if (sendWhatsapp && clientPhone && !isDummyPhoneNumber(clientPhone)) {
+        // Automatically send SMS/WhatsApp confirmation to client for new appointments via Bird API
+        if (!appointment && sendWhatsapp && clientPhone && !isDummyPhoneNumber(clientPhone)) {
           try {
             const { data: smsRes } = await supabase.functions.invoke('send-reminder', {
               method: 'POST',
@@ -616,21 +707,7 @@ export function AppointmentForm({
                 channel: 'sms',
                 recipient_type: 'client',
                 recipient_address: clientPhone,
-                appointment: {
-                  id: savedAppt.id,
-                  appointment_date: savedAppt.appointment_date,
-                  start_time: savedAppt.start_time,
-                  end_time: savedAppt.end_time,
-                  appointment_type: savedAppt.appointment_type,
-                  client_name: savedAppt.client_name,
-                  client_phone: savedAppt.client_phone,
-                  client_email: savedAppt.client_email,
-                  notes: savedAppt.notes,
-                  assigned_to: savedAppt.assigned_to,
-                  customer_id: savedAppt.customer_id ?? null,
-                  company_id: savedAppt.company_id ?? null,
-                  company_snapshot: savedAppt.company_snapshot,
-                },
+                appointment: emailApptPayload,
                 profile: assignedProfile
                   ? { full_name: assignedProfile.full_name, email: assignedProfile.email, phone: assignedProfile.phone }
                   : null,
@@ -719,7 +796,9 @@ export function AppointmentForm({
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">Date *</label>
+              <label className="block text-sm font-medium text-slate-700 mb-1">
+                Date * <span className="text-xs font-normal text-slate-400">({formatDateMMDDYYYY(date)})</span>
+              </label>
               <input
                 type="date"
                 value={date}
@@ -742,23 +821,50 @@ export function AppointmentForm({
             </div>
             <div>
               <label className="block text-sm font-medium text-slate-700 mb-1">Duration *</label>
-              <select
-                value={duration}
-                onChange={(e) => setDuration(Number(e.target.value) as DurationMinutes)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
-              >
-                {DURATIONS.map(d => (
-                  <option key={d} value={d}>{d} minutes</option>
-                ))}
-              </select>
+              <div className="flex gap-2">
+                <select
+                  value={customDurationMode || !DURATIONS.includes(duration) ? 'custom' : String(duration)}
+                  onChange={(e) => {
+                    if (e.target.value === 'custom') {
+                      setCustomDurationMode(true);
+                    } else {
+                      setCustomDurationMode(false);
+                      setDuration(Number(e.target.value));
+                    }
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
+                >
+                  {DURATIONS.map(d => (
+                    <option key={d} value={d}>{d} minutes</option>
+                  ))}
+                  <option value="custom">Custom...</option>
+                </select>
+                {(customDurationMode || !DURATIONS.includes(duration)) && (
+                  <input
+                    type="number"
+                    min={5}
+                    max={480}
+                    step={5}
+                    value={duration}
+                    onChange={(e) => setDuration(Math.max(5, Math.min(480, Number(e.target.value) || 15)))}
+                    aria-label="Custom duration in minutes"
+                    className="w-24 px-2.5 py-2 border border-teal-300 bg-teal-50/30 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm tabular-nums"
+                  />
+                )}
+              </div>
             </div>
           </div>
 
-          <div className="text-sm text-slate-500 bg-slate-50 rounded-lg px-3 py-2">
-            End time: <strong>{formatTime12(endTime)}</strong>
-            {endTime > '19:00:00' && (
-              <span className="text-red-600 ml-2">(Exceeds 7:00 PM — will be rejected)</span>
-            )}
+          <div className="text-sm text-slate-500 bg-slate-50 rounded-lg px-3 py-2 flex items-center justify-between gap-2 flex-wrap">
+            <span>
+              End time: <strong>{formatTime12(endTime)}</strong>
+              {endTime > '19:00:00' && (
+                <span className="text-red-600 ml-2">(Exceeds 7:00 PM — will be rejected)</span>
+              )}
+            </span>
+            <span className="text-xs text-slate-400">
+              {formatDateMMDDYYYY(date)} · {formatTime12(startTime)} – {formatTime12(endTime)}
+            </span>
           </div>
 
           <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/50 space-y-3">
@@ -856,18 +962,111 @@ export function AppointmentForm({
             </div>
           )}
 
-          <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1">Appointment Type *</label>
-            <select
-              value={apptType}
-              onChange={(e) => setApptType(e.target.value as AppointmentType)}
-              className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
-            >
-              {APPOINTMENT_TYPES.map(t => (
-                <option key={t} value={t}>{t}</option>
-              ))}
-            </select>
-          </div>
+          {!isPersonal && (
+            <div className="border border-teal-200/80 bg-gradient-to-br from-teal-50/40 via-white to-sky-50/40 rounded-xl p-4 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1 flex items-center gap-1.5">
+                    <Briefcase className="w-3.5 h-3.5 text-teal-600" />
+                    Booking Service
+                    {servicesLoading && <Loader2 className="w-3 h-3 animate-spin text-teal-600" />}
+                  </label>
+                  <select
+                    value={serviceId || ''}
+                    onChange={(e) => handleSelectService(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
+                  >
+                    <option value="">-- Custom / Manual --</option>
+                    {visibleServices.map((svc) => (
+                      <option key={svc.id} value={svc.id}>
+                        {svc.name} ({svc.duration_minutes} min{!svc.is_active ? ' · Inactive' : ''})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">Appointment Category *</label>
+                  <select
+                    value={apptType}
+                    onChange={(e) => setApptType(e.target.value as AppointmentType)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
+                  >
+                    {APPOINTMENT_TYPES.map(t => (
+                      <option key={t} value={t}>{t}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Appointment Title <span className="text-slate-400 font-normal">(auto-filled from service, optional override)</span>
+                </label>
+                <input
+                  type="text"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="e.g., Tax Consultation, LLC Filing Review..."
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-sm font-medium text-slate-700">Meeting Format *</label>
+                  {selectedService && selectedService.allowed_format !== 'both' && (
+                    <span className="text-[11px] font-medium text-teal-700">
+                      {selectedService.allowed_format === 'in_person' ? 'In-Person Only service' : 'Phone Only service'}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    disabled={selectedService?.allowed_format === 'phone'}
+                    onClick={() => setMeetingType('in_person')}
+                    className={`flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl border text-sm font-semibold transition ${
+                      meetingType === 'in_person'
+                        ? 'bg-emerald-50 border-emerald-500 text-emerald-800 ring-1 ring-emerald-500 shadow-sm'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    } disabled:opacity-45 disabled:cursor-not-allowed`}
+                  >
+                    <MapPin className={`w-4 h-4 ${meetingType === 'in_person' ? 'text-emerald-600' : 'text-slate-400'}`} />
+                    <span>In-Person</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedService?.allowed_format === 'in_person'}
+                    onClick={() => setMeetingType('phone')}
+                    className={`flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl border text-sm font-semibold transition ${
+                      meetingType === 'phone'
+                        ? 'bg-sky-50 border-sky-500 text-sky-800 ring-1 ring-sky-500 shadow-sm'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    } disabled:opacity-45 disabled:cursor-not-allowed`}
+                  >
+                    <Phone className={`w-4 h-4 ${meetingType === 'phone' ? 'text-sky-600' : 'text-slate-400'}`} />
+                    <span>Phone</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {isPersonal && (
+            <div>
+              <label className="block text-sm font-medium text-slate-700 mb-1">Appointment Type *</label>
+              <select
+                value={apptType}
+                onChange={(e) => setApptType(e.target.value as AppointmentType)}
+                className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
+              >
+                {APPOINTMENT_TYPES.map(t => (
+                  <option key={t} value={t}>{t}</option>
+                ))}
+              </select>
+            </div>
+          )}
 
           {isPersonal ? (
             <div className="border border-slate-200 rounded-xl p-4 space-y-2 bg-slate-50/50">
@@ -1225,6 +1424,7 @@ export function AppointmentForm({
                 setCompanyId(e.target.value || null);
                 setCompanyManuallyChanged(true);
                 setCompanyConflictCustomer(null);
+                setServiceId(null);
               }}
               className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
             >

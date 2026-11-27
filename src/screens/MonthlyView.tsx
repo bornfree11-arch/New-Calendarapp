@@ -102,6 +102,7 @@ export function MonthlyView({
 
   function handleDateClick(date: Date) {
     setSelectedDate(date);
+    setCenterDate(new Date(date.getFullYear(), date.getMonth(), 15));
     onSelectDate(date);
   }
 
@@ -152,7 +153,8 @@ export function MonthlyView({
                 profiles={profiles}
                 tasks={tasks}
                 selectedDate={selectedDate}
-                onDateClick={handleSideMonthClick}
+                onDateClick={handleDateClick}
+                onHeaderClick={() => handleSideMonthClick(prevMonth)}
                 compact
               />
             </div>
@@ -187,7 +189,8 @@ export function MonthlyView({
                   profiles={profiles}
                   tasks={tasks}
                   selectedDate={selectedDate}
-                  onDateClick={handleSideMonthClick}
+                  onDateClick={handleDateClick}
+                  onHeaderClick={() => handleSideMonthClick(nextMonth)}
                   compact
                 />
               </div>

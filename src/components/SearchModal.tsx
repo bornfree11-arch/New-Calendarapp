@@ -2,8 +2,8 @@ import { useState, useEffect } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { searchAppointments } from '@/lib/store';
 import { Appointment, Profile } from '@/types';
-import { formatTime12, formatDateMedium, parseDateISO } from '@/lib/dateUtils';
-import { X, Search, Calendar, Loader2, Lock } from 'lucide-react';
+import { formatTime12, formatDateMMDDYYYY } from '@/lib/dateUtils';
+import { X, Search, Calendar, Loader2, Lock, MapPin, Phone } from 'lucide-react';
 
 interface SearchModalProps {
   profiles: Profile[];
@@ -115,18 +115,30 @@ export function SearchModal({ profiles, onClose, onResultClick }: SearchModalPro
                       />
                     )}
                     <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <span className="font-medium text-slate-800 text-sm truncate">{appt.client_name}</span>
-                        {appt.is_personal && (
+                        {appt.is_personal ? (
                           <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 bg-slate-800 text-white rounded-full font-medium shrink-0">
                             <Lock className="w-2.5 h-2.5" />
                             Personal
                           </span>
+                        ) : appt.meeting_type === 'phone' ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 bg-sky-50 text-sky-700 border border-sky-200 rounded-full font-semibold shrink-0">
+                            <Phone className="w-2.5 h-2.5" />
+                            Phone
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full font-semibold shrink-0">
+                            <MapPin className="w-2.5 h-2.5" />
+                            In-Person
+                          </span>
                         )}
-                        <span className="text-xs text-slate-400">{appt.appointment_type}</span>
+                        <span className="text-xs text-slate-400">
+                          {appt.title ? `${appt.title} · ${appt.appointment_type}` : appt.appointment_type}
+                        </span>
                       </div>
                       <div className="text-xs text-slate-500 mt-0.5">
-                        {formatDateMedium(parseDateISO(appt.appointment_date))} · {formatTime12(appt.start_time)} – {formatTime12(appt.end_time)}
+                        {formatDateMMDDYYYY(appt.appointment_date)} · {formatTime12(appt.start_time)} – {formatTime12(appt.end_time)}
                         {' · '}{prof?.full_name || 'Unknown'}
                         {' · '}<span className={
                           appt.status === 'Cancelled' ? 'text-red-500' :

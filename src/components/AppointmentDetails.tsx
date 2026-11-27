@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { Appointment, Profile, Company, Customer } from '@/types';
-import { formatTime12, formatDateLong, formatDateMMDDYYYY, formatRecurrenceLabel, getInitials, isDummyPhoneNumber } from '@/lib/dateUtils';
+import { formatTime12, formatDateMMDDYYYY, formatRecurrenceLabel, getInitials, isDummyPhoneNumber } from '@/lib/dateUtils';
 import { supabase } from '@/lib/supabase';
 import { findMatchingCustomer, saveCustomer, searchCustomers, logCalendarSentEmail, linkAppointmentCustomer, normalizeAppointmentStatus, formatAppointmentStatusLabel, deleteRecurringAppointments, cancelRecurringAppointments, updateAppointmentStatus } from '@/lib/store';
 import { X, Edit2, Trash2, MapPin, Phone, Mail, Clock, Building, Send, MessageSquare, CheckCircle2, AlertCircle, BookUser, Link2, Loader2, Search, Globe, CalendarClock, Lock, Repeat, XCircle } from 'lucide-react';
@@ -316,7 +316,9 @@ export function AppointmentDetails({
             )}
             <div>
               <h2 className="text-lg font-semibold text-slate-800">{appointment.client_name}</h2>
-              <div className="text-sm text-slate-500">{appointment.appointment_type}</div>
+              <div className="text-sm text-slate-500">
+                {appointment.title ? `${appointment.title} · ${appointment.appointment_type}` : appointment.appointment_type}
+              </div>
             </div>
           </div>
           <button onClick={onClose} className="p-1.5 hover:bg-slate-100 rounded-lg transition">
@@ -325,11 +327,24 @@ export function AppointmentDetails({
         </div>
 
         <div className="px-6 py-4 space-y-4">
-          {/* Status badge */}
+          {/* Status & meeting format badges */}
           <div className="flex items-center gap-2 flex-wrap">
             <div className={`inline-flex items-center px-3 py-1 rounded-full text-sm font-medium ${STATUS_BADGE[normalizeAppointmentStatus(appointment.status)] || 'bg-slate-100 text-slate-700'}`}>
               {formatAppointmentStatusLabel(appointment.status)}
             </div>
+            {!isPersonal && (
+              appointment.meeting_type === 'phone' ? (
+                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-sky-50 text-sky-700 border border-sky-200">
+                  <Phone className="w-3 h-3" />
+                  Phone
+                </div>
+              ) : (
+                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  <MapPin className="w-3 h-3" />
+                  In-Person
+                </div>
+              )
+            )}
             {isPersonal && (
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-slate-800 text-white">
                 <Lock className="w-3 h-3" />
@@ -353,7 +368,7 @@ export function AppointmentDetails({
           <div className="flex items-center gap-2 text-slate-700">
             <Clock className="w-4 h-4 text-slate-400 shrink-0" />
             <span className="text-sm">
-              {formatDateLong(new Date(appointment.appointment_date + 'T00:00'))} ·{' '}
+              {formatDateMMDDYYYY(appointment.appointment_date)} ·{' '}
               {formatTime12(appointment.start_time)} – {formatTime12(appointment.end_time)}
             </span>
           </div>

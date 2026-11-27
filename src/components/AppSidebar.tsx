@@ -20,6 +20,7 @@ import {
   ChevronRight,
   PanelLeftClose,
   PanelLeftOpen,
+  Settings,
 } from 'lucide-react';
 
 export type SidebarActiveView = 'monthly' | 'daily' | 'allAppointments' | 'tasks';
@@ -27,6 +28,7 @@ export type SidebarActiveModal =
   | 'search'
   | 'userManagement'
   | 'companyManagement'
+  | 'settings'
   | 'customerDirectory'
   | 'auditLog'
   | 'exportCSV'
@@ -49,6 +51,7 @@ interface AppSidebarProps {
   onOpenSearch: () => void;
   onOpenUserManagement: () => void;
   onOpenCompanyManagement: () => void;
+  onOpenSettings: () => void;
   onOpenAuditLog: () => void;
   onOpenReminderStatus: () => void;
   onOpenExport: () => void;
@@ -79,6 +82,7 @@ export function AppSidebar({
   onOpenSearch,
   onOpenUserManagement,
   onOpenCompanyManagement,
+  onOpenSettings,
   onOpenAuditLog,
   onOpenReminderStatus,
   onOpenExport,
@@ -92,6 +96,7 @@ export function AppSidebar({
   const isAdminModalActive =
     activeModal === 'userManagement' ||
     activeModal === 'companyManagement' ||
+    activeModal === 'settings' ||
     activeModal === 'auditLog' ||
     activeModal === 'reminderStatus' ||
     activeModal === 'exportCSV';
@@ -304,6 +309,15 @@ export function AppSidebar({
                     }}
                   />
                   <AdminFlyoutItem
+                    icon={<Settings className="w-4 h-4 shrink-0" />}
+                    label="Booking Settings"
+                    active={activeModal === 'settings'}
+                    onClick={() => {
+                      onOpenSettings();
+                      setShowAdminMenu(false);
+                    }}
+                  />
+                  <AdminFlyoutItem
                     icon={<ScrollText className="w-4 h-4 shrink-0" />}
                     label="Audit Log"
                     active={activeModal === 'auditLog'}
@@ -348,6 +362,12 @@ export function AppSidebar({
                   label="Company Management"
                   active={activeModal === 'companyManagement'}
                   onClick={onOpenCompanyManagement}
+                />
+                <AdminInlineItem
+                  icon={<Settings className="w-3.5 h-3.5 shrink-0" />}
+                  label="Booking Settings"
+                  active={activeModal === 'settings'}
+                  onClick={onOpenSettings}
                 />
                 <AdminInlineItem
                   icon={<ScrollText className="w-3.5 h-3.5 shrink-0" />}

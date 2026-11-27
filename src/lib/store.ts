@@ -1,6 +1,6 @@
 import { supabase } from '@/lib/supabase';
-import { Appointment, AppointmentStatus, Profile, Company, AppointmentTypeMapping, CompanySnapshot, Task, Subtask, TaskStatusHistoryEntry, TaskActionCategory, TaskStatus, ReminderAttempt, DeliveryAlert, DeliveryFailureWithDetails, FocusSession, FocusSessionTask, Customer, CustomerRole, CUSTOMER_ROLES, SentEmailRecord } from '@/types';
-import { isDummyPhoneNumber, formatPhoneNumber, isValidEmail, generateRecurringOccurrenceDates } from '@/lib/dateUtils';
+import { Appointment, AppointmentStatus, Profile, Company, AppointmentTypeMapping, CompanySnapshot, Task, Subtask, TaskStatusHistoryEntry, TaskActionCategory, TaskStatus, ReminderAttempt, DeliveryAlert, DeliveryFailureWithDetails, FocusSession, FocusSessionTask, Customer, CustomerRole, CUSTOMER_ROLES, SentEmailRecord, BookingService, BookingAvailability, ServiceAllowedFormat } from '@/types';
+import { isDummyPhoneNumber, formatPhoneNumber, isValidEmail, generateRecurringOccurrenceDates, normalizeTimeToHHmm } from '@/lib/dateUtils';
 
 export interface AuditEntry {
   id: string;
@@ -256,6 +256,11 @@ function normalizeAppointment(row: Appointment): Appointment {
   return {
     ...row,
     is_personal: Boolean(row.is_personal),
+    service_id: row.service_id ?? null,
+    title: row.title ?? null,
+    meeting_type: row.meeting_type === 'phone' ? 'phone' : 'in_person',
+    booking_source: row.booking_source === 'public_web' ? 'public_web' : 'internal',
+    manage_token: row.manage_token ?? null,
     recurrence_rule: row.recurrence_rule ?? 'none',
     recurrence_group_id: row.recurrence_group_id ?? null,
     recurrence_end_date: row.recurrence_end_date ?? null,
@@ -855,6 +860,424 @@ export async function saveCompany(company: Partial<Company> & { id?: string }, a
   return data;
 }
 
+// --- Booking Services & Availability API ---
+
+export const STARTER_BOOKING_SERVICES: Array<{
+  name: string;
+  duration_minutes: number;
+  allowed_format: ServiceAllowedFormat;
+  is_active: boolean;
+  sort_order: number;
+}> = [
+  { name: 'Tax Consultation', duration_minutes: 30, allowed_format: 'both', is_active: true, sort_order: 0 },
+  { name: 'Tax Preparation', duration_minutes: 60, allowed_format: 'both', is_active: true, sort_order: 1 },
+  { name: 'Notary / Document Service', duration_minutes: 15, allowed_format: 'in_person', is_active: true, sort_order: 2 },
+  { name: 'Business / LLC Formation', duration_minutes: 30, allowed_format: 'both', is_active: true, sort_order: 3 },
+  { name: 'Insurance Consultation', duration_minutes: 30, allowed_format: 'both', is_active: true, sort_order: 4 },
+];
+
+export async function getBookingServices(companyId?: string | null, onlyActive = false): Promise<BookingService[]> {
+  let q = supabase
+    .from('booking_services')
+    .select('*')
+    .order('sort_order', { ascending: true })
+    .order('created_at', { ascending: true });
+  if (companyId) {
+    q = q.eq('company_id', companyId);
+  }
+  if (onlyActive) {
+    q = q.eq('is_active', true);
+  }
+  const { data, error } = await q;
+  if (error) throw new Error(formatSupabaseError(error, 'Failed to load booking services.'));
+  return ((data || []) as BookingService[]).map((s) => ({
+    ...s,
+    duration_minutes: Number(s.duration_minutes) || 30,
+    allowed_format: (s.allowed_format === 'in_person' || s.allowed_format === 'phone' || s.allowed_format === 'both')
+      ? s.allowed_format
+      : 'both',
+    is_active: Boolean(s.is_active),
+    sort_order: Number(s.sort_order) || 0,
+  }));
+}
+
+export async function seedStarterBookingServices(companyId: string, actorId: string | null): Promise<BookingService[]> {
+  const existing = await getBookingServices(companyId, false);
+  if (existing.length > 0) return existing;
+
+  const rows = STARTER_BOOKING_SERVICES.map((s) => ({
+    company_id: companyId,
+    name: s.name,
+    duration_minutes: s.duration_minutes,
+    allowed_format: s.allowed_format,
+    is_active: s.is_active,
+    sort_order: s.sort_order,
+  }));
+  const { data, error } = await supabase
+    .from('booking_services')
+    .insert(rows)
+    .select('*');
+  if (error) throw new Error(formatSupabaseError(error, 'Failed to seed starter booking services.'));
+  const seeded = (data || []) as BookingService[];
+  await logAudit('INSERT', 'booking_services', `Seeded ${seeded.length} starter services`, null, { company_id: companyId, count: seeded.length }, actorId);
+  return seeded.sort((a, b) => a.sort_order - b.sort_order);
+}
+
+export async function saveBookingService(
+  service: Partial<BookingService> & { company_id: string; name: string },
+  actorId: string | null,
+): Promise<BookingService> {
+  const payload = {
+    company_id: service.company_id,
+    name: service.name.trim(),
+    duration_minutes: Math.max(5, Math.min(480, Math.round(Number(service.duration_minutes) || 30))),
+    allowed_format: service.allowed_format || 'both',
+    is_active: service.is_active ?? true,
+    sort_order: Number.isFinite(service.sort_order) ? Number(service.sort_order) : 0,
+  };
+
+  if (service.id) {
+    const { data: existing } = await supabase
+      .from('booking_services')
+      .select('*')
+      .eq('id', service.id)
+      .maybeSingle<BookingService>();
+
+    const { data, error } = await supabase
+      .from('booking_services')
+      .update(payload)
+      .eq('id', service.id)
+      .select('*')
+      .single<BookingService>();
+    if (error) throw new Error(formatSupabaseError(error, 'Failed to update booking service.'));
+    await logAudit(
+      'UPDATE',
+      'booking_services',
+      `Updated booking service "${data.name}"`,
+      (existing || null) as unknown as Record<string, unknown> | null,
+      data as unknown as Record<string, unknown>,
+      actorId,
+    );
+    return data;
+  }
+
+  const { data, error } = await supabase
+    .from('booking_services')
+    .insert(payload)
+    .select('*')
+    .single<BookingService>();
+  if (error) throw new Error(formatSupabaseError(error, 'Failed to create booking service.'));
+  await logAudit(
+    'INSERT',
+    'booking_services',
+    `Created booking service "${data.name}"`,
+    null,
+    data as unknown as Record<string, unknown>,
+    actorId,
+  );
+  return data;
+}
+
+export async function deleteBookingService(id: string, actorId: string | null): Promise<void> {
+  const { data: deleted } = await supabase
+    .from('booking_services')
+    .select('*')
+    .eq('id', id)
+    .maybeSingle<BookingService>();
+  const { error } = await supabase.from('booking_services').delete().eq('id', id);
+  if (error) throw new Error(formatSupabaseError(error, 'Failed to delete booking service.'));
+  if (deleted) {
+    await logAudit(
+      'DELETE',
+      'booking_services',
+      `Deleted booking service "${deleted.name}"`,
+      deleted as unknown as Record<string, unknown>,
+      null,
+      actorId,
+    );
+  }
+}
+
+export async function reorderBookingServices(
+  orderedIds: string[],
+  companyId: string,
+  actorId: string | null,
+): Promise<void> {
+  for (let i = 0; i < orderedIds.length; i++) {
+    const { error } = await supabase
+      .from('booking_services')
+      .update({ sort_order: i })
+      .eq('id', orderedIds[i])
+      .eq('company_id', companyId);
+    if (error) throw new Error(formatSupabaseError(error, 'Failed to reorder booking services.'));
+  }
+  await logAudit('UPDATE', 'booking_services', 'Reordered booking services', null, { company_id: companyId, order: orderedIds }, actorId);
+}
+
+export function buildDefaultWeeklyAvailability(
+  companyId: string,
+): Array<Omit<BookingAvailability, 'id' | 'updated_at'>> {
+  return [0, 1, 2, 3, 4, 5, 6].map((day) => ({
+    company_id: companyId,
+    day_of_week: day,
+    is_open: day >= 1 && day <= 5,
+    start_time: '09:00',
+    end_time: '17:00',
+    buffer_minutes: 0,
+    min_notice_hours: 2,
+    max_advance_days: 60,
+  }));
+}
+
+export async function getBookingAvailability(companyId: string): Promise<BookingAvailability[]> {
+  const { data, error } = await supabase
+    .from('booking_availability')
+    .select('*')
+    .eq('company_id', companyId)
+    .order('day_of_week', { ascending: true });
+  if (error) throw new Error(formatSupabaseError(error, 'Failed to load availability hours.'));
+  return ((data || []) as BookingAvailability[]).map((row) => ({
+    ...row,
+    day_of_week: Number(row.day_of_week),
+    is_open: Boolean(row.is_open),
+    start_time: normalizeTimeToHHmm(row.start_time, '09:00'),
+    end_time: normalizeTimeToHHmm(row.end_time, '17:00'),
+    buffer_minutes: Number(row.buffer_minutes) || 0,
+    min_notice_hours: row.min_notice_hours == null ? 2 : (Number(row.min_notice_hours) || 0),
+    max_advance_days: Number(row.max_advance_days) || 60,
+  }));
+}
+
+export async function saveBookingAvailability(
+  companyId: string,
+  rows: Array<Omit<BookingAvailability, 'id' | 'updated_at'>>,
+  actorId: string | null,
+): Promise<BookingAvailability[]> {
+  const nowIso = new Date().toISOString();
+  const payload = rows.map((r) => ({
+    company_id: companyId,
+    day_of_week: r.day_of_week,
+    is_open: Boolean(r.is_open),
+    start_time: normalizeTimeToHHmm(r.start_time, '09:00'),
+    end_time: normalizeTimeToHHmm(r.end_time, '17:00'),
+    buffer_minutes: Math.max(0, Math.round(Number(r.buffer_minutes) || 0)),
+    min_notice_hours: Math.max(0, Math.round(Number(r.min_notice_hours) || 0)),
+    max_advance_days: Math.max(1, Math.round(Number(r.max_advance_days) || 60)),
+    updated_at: nowIso,
+  }));
+
+  const { data, error } = await supabase
+    .from('booking_availability')
+    .upsert(payload, { onConflict: 'company_id,day_of_week' })
+    .select('*');
+  if (error) throw new Error(formatSupabaseError(error, 'Failed to save weekly availability hours.'));
+
+  await logAudit(
+    'UPDATE',
+    'booking_availability',
+    'Updated weekly availability hours',
+    null,
+    { company_id: companyId, days: payload.length },
+    actorId,
+  );
+
+  return ((data || []) as BookingAvailability[])
+    .map((row) => ({
+      ...row,
+      start_time: normalizeTimeToHHmm(row.start_time, '09:00'),
+      end_time: normalizeTimeToHHmm(row.end_time, '17:00'),
+    }))
+    .sort((a, b) => a.day_of_week - b.day_of_week);
+}
+
+// --- Public Self-Service Booking API ---
+
+export interface PublicCompanyInfo {
+  id: string;
+  name: string;
+  address_line1: string;
+  address_line2: string;
+  city: string;
+  state: string;
+  zip_code: string;
+  phone: string | null;
+}
+
+export interface PublicBookingContext {
+  found: boolean;
+  error?: string;
+  company?: PublicCompanyInfo;
+  services: BookingService[];
+  availability: Array<Omit<BookingAvailability, 'id' | 'company_id' | 'updated_at'>>;
+  business_timezone: string;
+}
+
+export interface PublicBusySlot {
+  start_time: string;
+  end_time: string;
+}
+
+export interface PublicBookResult {
+  id: string;
+  manage_token: string;
+  appointment_date: string;
+  start_time: string;
+  end_time: string;
+  duration_minutes: number;
+  title: string;
+  appointment_type: string;
+  meeting_type: 'in_person' | 'phone';
+  status: string;
+  client_name: string;
+  company_id: string;
+  company_snapshot: PublicCompanyInfo;
+}
+
+export interface PublicManageLookupResult {
+  found: boolean;
+  appointment: {
+    id: string;
+    manage_token: string;
+    appointment_date: string;
+    start_time: string;
+    end_time: string;
+    duration_minutes: number;
+    title: string;
+    appointment_type: string;
+    service_id: string | null;
+    allowed_format: ServiceAllowedFormat;
+    meeting_type: 'in_person' | 'phone';
+    status: string;
+    client_name: string;
+    notes: string;
+    company_id: string | null;
+    company_snapshot: PublicCompanyInfo | null;
+  };
+  company: PublicCompanyInfo | null;
+  availability: Array<Omit<BookingAvailability, 'id' | 'company_id' | 'updated_at'>>;
+  business_timezone: string;
+  min_notice_hours: number;
+  can_self_manage: boolean;
+  cutoff_reason: string | null;
+}
+
+export async function getPublicBookingContext(companySlug: string): Promise<PublicBookingContext> {
+  const { data, error } = await supabase.rpc('get_public_booking_context', {
+    p_company_slug: companySlug,
+  });
+  if (error) {
+    throw new Error(formatSupabaseError(error, 'Failed to load booking availability.'));
+  }
+  const result = (data || {}) as Partial<PublicBookingContext>;
+  return {
+    found: Boolean(result.found),
+    error: result.error,
+    company: result.company,
+    services: ((result.services || []) as BookingService[]).map((s) => ({
+      ...s,
+      duration_minutes: Number(s.duration_minutes) || 30,
+      allowed_format: s.allowed_format === 'in_person' || s.allowed_format === 'phone' || s.allowed_format === 'both'
+        ? s.allowed_format
+        : 'both',
+      is_active: Boolean(s.is_active),
+      sort_order: Number(s.sort_order) || 0,
+    })),
+    availability: (result.availability || []).map((a) => ({
+      day_of_week: Number(a.day_of_week),
+      is_open: Boolean(a.is_open),
+      start_time: normalizeTimeToHHmm(a.start_time, '09:00'),
+      end_time: normalizeTimeToHHmm(a.end_time, '17:00'),
+      buffer_minutes: Number(a.buffer_minutes) || 0,
+      min_notice_hours: a.min_notice_hours == null ? 2 : (Number(a.min_notice_hours) || 0),
+      max_advance_days: Number(a.max_advance_days) || 60,
+    })),
+    business_timezone: result.business_timezone || 'America/New_York',
+  };
+}
+
+export async function getPublicBusySlots(
+  companyId: string,
+  dateISO: string,
+  excludeAppointmentId?: string | null,
+): Promise<PublicBusySlot[]> {
+  const { data, error } = await supabase.rpc('get_public_busy_slots', {
+    p_company_id: companyId,
+    p_date: dateISO,
+    p_exclude_appointment_id: excludeAppointmentId || null,
+  });
+  if (error) {
+    throw new Error(formatSupabaseError(error, 'Failed to load open time slots.'));
+  }
+  return (data || []) as PublicBusySlot[];
+}
+
+export async function publicBookAppointment(params: {
+  companyId: string;
+  serviceId: string;
+  meetingType: 'in_person' | 'phone';
+  appointmentDate: string;
+  startTime: string;
+  clientName: string;
+  clientPhone: string;
+  clientEmail: string;
+  notes?: string;
+  websiteUrl?: string;
+  elapsedSeconds: number;
+}): Promise<PublicBookResult> {
+  const { data, error } = await supabase.rpc('public_book_appointment', {
+    p_company_id: params.companyId,
+    p_service_id: params.serviceId,
+    p_meeting_type: params.meetingType,
+    p_appointment_date: params.appointmentDate,
+    p_start_time: params.startTime,
+    p_client_name: params.clientName,
+    p_client_phone: params.clientPhone,
+    p_client_email: params.clientEmail,
+    p_notes: params.notes || '',
+    p_website_url: params.websiteUrl || '',
+    p_elapsed_seconds: params.elapsedSeconds,
+  });
+  if (error) {
+    throw new Error(formatSupabaseError(error, 'Unable to complete booking.'));
+  }
+  return data as PublicBookResult;
+}
+
+export async function publicManageAppointment(params: {
+  manageToken: string;
+  action: 'get' | 'reschedule' | 'cancel';
+  newDate?: string | null;
+  newStartTime?: string | null;
+}): Promise<PublicManageLookupResult | { success: boolean; action: string; appointment: PublicBookResult }> {
+  const { data, error } = await supabase.rpc('public_manage_appointment', {
+    p_manage_token: params.manageToken,
+    p_action: params.action,
+    p_new_date: params.newDate || null,
+    p_new_start_time: params.newStartTime || null,
+  });
+  if (error) {
+    throw new Error(formatSupabaseError(error, 'Unable to manage appointment.'));
+  }
+  return data;
+}
+
+export async function notifyPublicBooking(
+  manageToken: string,
+  event: 'booked' | 'rescheduled' | 'cancelled',
+): Promise<void> {
+  try {
+    await supabase.functions.invoke('public-booking-notify', {
+      method: 'POST',
+      body: JSON.stringify({
+        manage_token: manageToken,
+        event,
+        app_origin: typeof window !== 'undefined' ? window.location.origin : '',
+      }),
+    });
+  } catch {
+    // Email notification failure must not block booking/reschedule confirmation UI
+  }
+}
 
 // --- Type Mappings API ---
 

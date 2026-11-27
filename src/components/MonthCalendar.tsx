@@ -19,6 +19,7 @@ interface MonthCalendarProps {
   tasks?: Task[];
   selectedDate: Date | null;
   onDateClick: (date: Date) => void;
+  onHeaderClick?: () => void;
   onTaskClick?: (taskId: string) => void;
   compact?: boolean;
 }
@@ -31,6 +32,7 @@ export function MonthCalendar({
   tasks = [],
   selectedDate,
   onDateClick,
+  onHeaderClick,
   onTaskClick,
   compact = false,
 }: MonthCalendarProps) {
@@ -74,9 +76,22 @@ export function MonthCalendar({
 
   return (
     <div className={compact ? 'text-xs' : ''}>
-      <div className={`font-semibold text-slate-700 mb-2 ${compact ? 'text-sm' : 'text-lg'}`}>
-        {MONTH_NAMES[month]} {year}
-      </div>
+      {onHeaderClick ? (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onHeaderClick();
+          }}
+          className={`block w-full text-left font-semibold text-slate-700 hover:text-teal-700 mb-2 transition cursor-pointer ${compact ? 'text-sm' : 'text-lg'}`}
+        >
+          {MONTH_NAMES[month]} {year}
+        </button>
+      ) : (
+        <div className={`font-semibold text-slate-700 mb-2 ${compact ? 'text-sm' : 'text-lg'}`}>
+          {MONTH_NAMES[month]} {year}
+        </div>
+      )}
       <div className="grid grid-cols-7 gap-0.5 mb-1">
         {dayNames.map((day, i) => (
           <div key={i} className={`text-center font-medium text-slate-400 ${compact ? 'text-[10px]' : 'text-xs'}`}>
@@ -99,7 +114,11 @@ export function MonthCalendar({
           return (
             <button
               key={i}
-              onClick={() => onDateClick(date)}
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDateClick(date);
+              }}
               className={`
                 ${compact ? 'h-7' : 'h-16'} rounded relative flex flex-col items-center
                 transition border

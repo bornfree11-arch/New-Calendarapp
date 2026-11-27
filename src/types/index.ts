@@ -41,8 +41,35 @@ export interface AppointmentTypeMapping {
 
 export type AppointmentType = 'Tax/Accounting' | 'ACA' | 'Medicare' | 'Life' | 'Other';
 export type AppointmentStatus = 'Scheduled' | 'Completed' | 'Cancelled' | 'No-show' | 'Rescheduled';
-export type DurationMinutes = 30 | 60 | 90 | 120;
+export type DurationMinutes = number;
 export type RecurrenceRule = 'none' | 'weekly' | 'monthly' | 'yearly';
+export type ServiceAllowedFormat = 'in_person' | 'phone' | 'both';
+export type MeetingType = 'in_person' | 'phone';
+export type BookingSource = 'internal' | 'public_web';
+
+export interface BookingService {
+  id: string;
+  company_id: string;
+  name: string;
+  duration_minutes: number;
+  allowed_format: ServiceAllowedFormat;
+  is_active: boolean;
+  sort_order: number;
+  created_at: string;
+}
+
+export interface BookingAvailability {
+  id: string;
+  company_id: string;
+  day_of_week: number;
+  is_open: boolean;
+  start_time: string;
+  end_time: string;
+  buffer_minutes: number;
+  min_notice_hours: number;
+  max_advance_days: number;
+  updated_at: string;
+}
 
 export const RECURRENCE_RULES: { value: RecurrenceRule; label: string }[] = [
   { value: 'none', label: 'Does not repeat' },
@@ -65,9 +92,14 @@ export interface Appointment {
   id: string;
   appointment_date: string;
   start_time: string;
-  duration_minutes: DurationMinutes;
+  duration_minutes: number;
   end_time: string;
   appointment_type: AppointmentType;
+  title?: string | null;
+  service_id?: string | null;
+  meeting_type?: MeetingType;
+  booking_source?: BookingSource;
+  manage_token?: string | null;
   client_name: string;
   client_phone: string;
   client_email: string;
@@ -168,7 +200,7 @@ export const APPOINTMENT_STATUSES: AppointmentStatus[] = [
   'Rescheduled',
 ];
 
-export const DURATIONS: DurationMinutes[] = [30, 60, 90, 120];
+export const DURATIONS: number[] = [15, 30, 45, 60, 90, 120];
 
 export type TaskActionCategory = 'Call' | 'Email' | 'Text' | 'Personal' | 'Other';
 export type TaskStatus = 'Not Started' | 'In Progress' | 'On Hold' | 'Cancelled' | 'Completed';

@@ -42,6 +42,11 @@ interface AppointmentRow {
   customer_id?: string | null;
   company_id?: string | null;
   status?: string | null;
+  service_id?: string | null;
+  title?: string | null;
+  meeting_type?: string | null;
+  booking_source?: string | null;
+  manage_token?: string | null;
   send_whatsapp: boolean | null;
   employee_20min_reminded_at?: string | null;
   company_snapshot: {
@@ -419,18 +424,39 @@ async function insertSentEmail(params: {
 }
 
 // Dynamic company logo map — keyed by company name from the appointment snapshot.
-// Update or add entries here to customize each company's branded logo URL.
 const COMPANY_LOGOS: Record<string, string> = {
-  "STRESS FREE TAXES": `${yxjikabaxqzmutcxwqyy}/storage/v1/object/public/email-assets/stress-free-taxes-logo.png`,
-  "MB Multiservice, LLC": `${yxjikabaxqzmutcxwqyy}/storage/v1/object/public/email-assets/mb-multiservice-logo.png`,
+  "STRESS FREE TAXES": `${supabaseUrl}/storage/v1/object/public/email-assets/stress-free-taxes-logo.png`,
+  "SMARTER FUTURE, LLC": `${supabaseUrl}/storage/v1/object/public/email-assets/smarter-future-logo.png`,
+  "MB Multiservice, LLC": `${supabaseUrl}/storage/v1/object/public/email-assets/mb-multiservice-logo.png`,
 };
 
-const DEFAULT_LOGO_URL = `${yxjikabaxqzmutcxwqyy}/storage/v1/object/public/email-assets/default-logo.png`;
-
+const DEFAULT_LOGO_URL = `${supabaseUrl}/storage/v1/object/public/email-assets/default-logo.png`;
 
 function getCompanyLogo(companyName: string | undefined): string {
   if (!companyName) return DEFAULT_LOGO_URL;
-  return COMPANY_LOGOS[companyName] || DEFAULT_LOGO_URL;
+  const exact = COMPANY_LOGOS[companyName];
+  if (exact) return exact;
+  const lower = companyName.toLowerCase();
+  if (lower.includes("stress free")) return COMPANY_LOGOS["STRESS FREE TAXES"];
+  if (lower.includes("smarter future")) return COMPANY_LOGOS["SMARTER FUTURE, LLC"];
+  if (lower.includes("mb multiservice")) return COMPANY_LOGOS["MB Multiservice, LLC"];
+  return DEFAULT_LOGO_URL;
+}
+
+function sanitizeOrigin(raw?: string | null): string {
+  const candidates = [raw, Deno.env.get("PUBLIC_APP_URL") || ""];
+  for (const cand of candidates) {
+    if (!cand) continue;
+    try {
+      const parsed = new URL(cand.trim());
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore invalid origin
+    }
+  }
+  return "";
 }
 
 function escapeHtml(text: string): string {
@@ -442,7 +468,12 @@ function escapeHtml(text: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function buildEmailShell(innerContent: string, logoUrl: string): string {
+function buildEmailShell(innerContent: string, logoUrl: string, companyName?: string): string {
+  const isSmarter = (companyName || "").toLowerCase().includes("smarter future");
+  const headerHtml = isSmarter
+    ? `<div style="display:inline-block;padding:10px 20px;border-radius:10px;background:linear-gradient(135deg,#0f766e 0%,#0284c7 100%);color:#ffffff;font-size:18px;font-weight:700;">${escapeHtml(companyName || "Smarter Future, LLC")}</div>`
+    : `<img src="${logoUrl}" alt="Company Logo" style="max-height:60px;max-width:260px;height:auto;width:auto;display:inline-block;" />`;
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -458,12 +489,12 @@ function buildEmailShell(innerContent: string, logoUrl: string): string {
           <!-- Dynamic Brand Header -->
           <tr>
             <td style="padding:28px 40px 20px;text-align:center;background-color:#ffffff;">
-              <img src="${logoUrl}" alt="Company Logo" style="max-height:60px;max-width:260px;height:auto;width:auto;display:inline-block;" />
+              ${headerHtml}
             </td>
           </tr>
           <tr>
             <td style="padding:0 40px;background-color:#ffffff;">
-              <div style="height:4px;background:linear-gradient(90deg,#0f766e 0%,#14b8a6 100%);border-radius:2px;"></div>
+              <div style="height:4px;background:linear-gradient(90deg,#0f766e 0%,#0284c7 55%,#10b981 100%);border-radius:2px;"></div>
             </td>
           </tr>
           ${innerContent}
@@ -482,21 +513,45 @@ function buildEmailShell(innerContent: string, logoUrl: string): string {
 </html>`;
 }
 
-function buildClientEmail(appt: AppointmentRow, profile: ProfileRow): { subject: string; html: string; body: string } {
+function buildClientEmail(
+  appt: AppointmentRow,
+  profile: ProfileRow,
+  options?: { isReschedule?: boolean; appOrigin?: string },
+): { subject: string; html: string; body: string } {
   const company = appt.company_snapshot;
   const companyName = company?.name || "Our Office";
   const logoUrl = getCompanyLogo(company?.name);
-  const subject = `Appointment Confirmation – ${companyName}`;
+  const serviceLabel = (appt.title || appt.appointment_type || "Appointment").trim();
+  const isPhone = appt.meeting_type === "phone";
+  const addressStr = [
+    company?.address_line1,
+    company?.address_line2,
+    company ? `${company.city}, ${company.state} ${company.zip_code}` : null,
+  ].filter(Boolean).join(", ") || "3440 Hollywood Blvd., Ste. 415, Hollywood, FL";
+  const formatLabel = isPhone ? "Phone Call" : `In-Person (${addressStr})`;
+  const dateMMDD = formatDateMMDDYYYY(appt.appointment_date);
+  const manageOrigin = sanitizeOrigin(options?.appOrigin);
+  const manageUrl = appt.manage_token && manageOrigin
+    ? `${manageOrigin}/book/manage?token=${appt.manage_token}`
+    : "";
+
+  const isReschedule = Boolean(options?.isReschedule) || (appt.status || "").toLowerCase() === "rescheduled";
+  const subject = `${isReschedule ? "Appointment Rescheduled" : "Appointment Confirmation"} – ${companyName}`;
 
   const plainBody = [
     `Hello ${appt.client_name},`,
     "",
-    `Your appointment with ${profile.full_name} at ${companyName} is confirmed for ${formatDate(appt.appointment_date)} at ${formatTime(appt.start_time)}.`,
+    isReschedule
+      ? `Your appointment with ${profile.full_name} at ${companyName} has been rescheduled for ${dateMMDD} (${formatDate(appt.appointment_date)}) at ${formatTime(appt.start_time)}.`
+      : `Your appointment with ${profile.full_name} at ${companyName} is confirmed for ${dateMMDD} (${formatDate(appt.appointment_date)}) at ${formatTime(appt.start_time)}.`,
     "",
-    `Appointment Type: ${appt.appointment_type}`,
-    `Date: ${formatDate(appt.appointment_date)}`,
+    `Service: ${serviceLabel}`,
+    `Meeting Format: ${formatLabel}`,
+    `Date: ${dateMMDD} (${formatDate(appt.appointment_date)})`,
     `Time: ${formatTime(appt.start_time)} – ${formatTime(appt.end_time)}`,
     `Assigned to: ${profile.full_name}`,
+    "",
+    manageUrl ? `Reschedule or cancel online: ${manageUrl}` : "",
     "",
     company ? `Location:` : "",
     company?.name || "",
@@ -526,7 +581,11 @@ function buildClientEmail(appt: AppointmentRow, profile: ProfileRow): { subject:
           </tr>
           <tr>
             <td style="padding:0 40px 28px;">
-              <p style="margin:0;font-size:15px;color:#475569;line-height:1.6;">Your appointment with <strong style="color:#1e293b;">${escapeHtml(profile.full_name)}</strong> at <strong style="color:#1e293b;">${escapeHtml(companyName)}</strong> is confirmed. Here are the details:</p>
+              <p style="margin:0;font-size:15px;color:#475569;line-height:1.6;">${
+                isReschedule
+                  ? `Your appointment with <strong style="color:#1e293b;">${escapeHtml(profile.full_name)}</strong> at <strong style="color:#1e293b;">${escapeHtml(companyName)}</strong> has been rescheduled. Here are your updated details:`
+                  : `Your appointment with <strong style="color:#1e293b;">${escapeHtml(profile.full_name)}</strong> at <strong style="color:#1e293b;">${escapeHtml(companyName)}</strong> is confirmed. Here are the details:`
+              }</p>
             </td>
           </tr>
 
@@ -539,14 +598,20 @@ function buildClientEmail(appt: AppointmentRow, profile: ProfileRow): { subject:
                     <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
                       <tr>
                         <td style="padding-bottom:16px;">
-                          <p style="margin:0 0 4px;font-size:11px;font-weight:600;color:#94a3b8;text-transform:uppercase;letter-spacing:0.08em;">Appointment Type</p>
-                          <p style="margin:0;font-size:15px;color:#1e293b;font-weight:500;">${escapeHtml(appt.appointment_type)}</p>
+                          <p style="margin:0 0 4px;font-size:11px;font-weight:600;color:#94a3b8;text-transform:uppercase;letter-spacing:0.08em;">Service</p>
+                          <p style="margin:0;font-size:15px;color:#1e293b;font-weight:500;">${escapeHtml(serviceLabel)}</p>
+                        </td>
+                      </tr>
+                      <tr>
+                        <td style="padding-bottom:16px;border-top:1px solid #e2e8f0;padding-top:16px;">
+                          <p style="margin:0 0 4px;font-size:11px;font-weight:600;color:#94a3b8;text-transform:uppercase;letter-spacing:0.08em;">Meeting Format</p>
+                          <p style="margin:0;font-size:15px;color:#1e293b;font-weight:500;">${escapeHtml(formatLabel)}</p>
                         </td>
                       </tr>
                       <tr>
                         <td style="padding-bottom:16px;border-top:1px solid #e2e8f0;padding-top:16px;">
                           <p style="margin:0 0 4px;font-size:11px;font-weight:600;color:#94a3b8;text-transform:uppercase;letter-spacing:0.08em;">Date</p>
-                          <p style="margin:0;font-size:15px;color:#1e293b;font-weight:500;">${escapeHtml(formatDate(appt.appointment_date))}</p>
+                          <p style="margin:0;font-size:15px;color:#1e293b;font-weight:500;">${escapeHtml(dateMMDD)} (${escapeHtml(formatDate(appt.appointment_date))})</p>
                         </td>
                       </tr>
                       <tr>
@@ -567,6 +632,15 @@ function buildClientEmail(appt: AppointmentRow, profile: ProfileRow): { subject:
               </table>
             </td>
           </tr>
+
+          ${manageUrl ? `
+          <tr>
+            <td style="padding:0 40px 28px;text-align:center;">
+              <a href="${escapeHtml(manageUrl)}" style="display:inline-block;padding:12px 24px;background-color:#0f766e;color:#ffffff;font-size:14px;font-weight:600;text-decoration:none;border-radius:10px;">
+                Reschedule or Cancel Appointment
+              </a>
+            </td>
+          </tr>` : ""}
 
           <!-- Reschedule note -->
           <tr>
@@ -593,7 +667,7 @@ function buildClientEmail(appt: AppointmentRow, profile: ProfileRow): { subject:
             </td>
           </tr>`;
 
-  const html = buildEmailShell(innerContent, logoUrl);
+  const html = buildEmailShell(innerContent, logoUrl, company?.name);
   return { subject, html, body: plainBody };
 }
 
@@ -709,7 +783,7 @@ function buildCoworkerEmail(appt: AppointmentRow, profile: ProfileRow): { subjec
             </td>
           </tr>`;
 
-  const html = buildEmailShell(innerContent, logoUrl);
+  const html = buildEmailShell(innerContent, logoUrl, company?.name);
   return { subject, html, body: plainBody };
 }
 
@@ -944,7 +1018,10 @@ Deno.serve(async (req: Request) => {
       const { subject, html: emailHtml, body: emailBody } = isPersonal
         ? buildPersonalEmail(appt, effectiveProfile)
         : recipientType === "client"
-          ? buildClientEmail(appt, effectiveProfile)
+          ? buildClientEmail(appt, effectiveProfile, {
+              isReschedule: body?.reschedule === true,
+              appOrigin: typeof body?.app_origin === "string" ? body.app_origin : req.headers.get("origin") || "",
+            })
           : buildCoworkerEmail(appt, effectiveProfile);
 
       const result = await sendEmail(targetEmailAddress, subject, emailBody, emailHtml);
@@ -1254,8 +1331,7 @@ Deno.serve(async (req: Request) => {
             normalizedStatus === "completed" ||
             normalizedStatus === "no-show" ||
             normalizedStatus === "noshow" ||
-            normalizedStatus === "no_show" ||
-            normalizedStatus === "rescheduled"
+            normalizedStatus === "no_show"
           ) {
             continue;
           }
