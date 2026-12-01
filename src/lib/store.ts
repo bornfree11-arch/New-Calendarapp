@@ -131,6 +131,12 @@ export interface ReminderRow {
   error_details: string;
   retry_count: number;
   created_at: string;
+  appointments?: {
+    client_name?: string;
+    status?: string;
+    appointment_date?: string;
+    start_time?: string;
+  } | null;
 }
 
 async function logAudit(action: string, table: string, summary: string, prev: Record<string, unknown> | null, next: Record<string, unknown> | null, userId: string | null): Promise<void> {
@@ -1337,7 +1343,7 @@ export async function getAuditLogs(limit: number = 50): Promise<AuditEntry[]> {
 export async function getReminders(): Promise<ReminderRow[]> {
   const { data, error } = await supabase
     .from('reminders')
-    .select('*')
+    .select('*, appointments(client_name, status, appointment_date, start_time)')
     .order('scheduled_send_at', { ascending: false });
   if (error) throw error;
   return (data || []) as ReminderRow[];

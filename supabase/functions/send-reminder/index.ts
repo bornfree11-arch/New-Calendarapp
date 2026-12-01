@@ -1099,6 +1099,17 @@ Deno.serve(async (req: Request) => {
         continue;
       }
 
+      // Treat 'Scheduled' and 'Rescheduled' as active scheduled statuses
+      const normApptStatus = (appt.status || "").trim().toLowerCase();
+      if (normApptStatus !== "scheduled" && normApptStatus !== "rescheduled") {
+        await supabase
+          .from("reminders")
+          .update({ status: "cancelled", error_details: "Appointment not in Scheduled state", attempted_at: now })
+          .eq("id", reminder.id);
+        results.push({ id: reminder.id, status: "cancelled", error: "Appointment not in Scheduled state" });
+        continue;
+      }
+
       const isPersonal = Boolean(appt.is_personal);
 
       // Personal appointments never send customer reminders

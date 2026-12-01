@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { getReminders, ReminderRow } from '@/lib/store';
-import { X, Bell, AlertCircle, Loader2 } from 'lucide-react';
+import { X, Bell, AlertCircle, Loader2, Calendar } from 'lucide-react';
 
 interface ReminderStatusProps {
   onClose: () => void;
@@ -57,7 +57,7 @@ export function ReminderStatus({ onClose }: ReminderStatusProps) {
         </div>
 
         <div className="mx-6 mt-4 bg-blue-50 border border-blue-200 rounded-xl p-3 text-xs text-blue-700">
-          Reminders are scheduled for 8:00 AM ET on the morning of each appointment. A scheduled job checks every few minutes and sends any due reminders. "Sent" means the email provider accepted the send request — confirmed delivery is not guaranteed.
+          Reminders are scheduled for 8:00 AM ET on the morning of each appointment (treating both <strong>Scheduled</strong> and <strong>Rescheduled</strong> as active states). A scheduled job checks every few minutes and sends any due reminders. "Sent" means the email provider accepted the send request — confirmed delivery is not guaranteed.
         </div>
 
         <div className="flex items-center justify-between px-6 py-3 border-b border-slate-100">
@@ -90,31 +90,47 @@ export function ReminderStatus({ onClose }: ReminderStatusProps) {
             <div className="text-center py-8 text-slate-400 text-sm">No reminders found.</div>
           ) : (
             <div className="space-y-2">
-              {reminders.map(r => (
-                <div key={r.id} className="flex items-start gap-3 px-4 py-3 rounded-lg border border-slate-100 hover:bg-slate-50 transition">
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className={`text-xs px-2 py-0.5 rounded font-medium ${STATUS_COLORS[r.status] || 'bg-slate-100'}`}>
-                        {r.status}
-                      </span>
-                      <span className="text-xs text-slate-500">{r.recipient_type}</span>
-                      {r.retry_count > 0 && (
-                        <span className="text-xs text-amber-600">retry {r.retry_count}/3</span>
+              {reminders.map(r => {
+                const appt = r.appointments;
+                const apptStatus = appt?.status || 'Scheduled';
+                const isRescheduled = apptStatus.toLowerCase() === 'rescheduled';
+                return (
+                  <div key={r.id} className="flex items-start gap-3 px-4 py-3 rounded-lg border border-slate-100 hover:bg-slate-50 transition">
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className={`text-xs px-2 py-0.5 rounded font-medium ${STATUS_COLORS[r.status] || 'bg-slate-100'}`}>
+                          {r.status}
+                        </span>
+                        <span className="text-xs text-slate-500 capitalize">{r.recipient_type}</span>
+                        {appt && (
+                          <span className={`text-xs px-2 py-0.5 rounded font-medium ${isRescheduled ? 'bg-purple-100 text-purple-700' : 'bg-slate-100 text-slate-700'}`}>
+                            Appointment: {apptStatus}
+                          </span>
+                        )}
+                        {r.retry_count > 0 && (
+                          <span className="text-xs text-amber-600">retry {r.retry_count}/3</span>
+                        )}
+                      </div>
+                      {appt && (
+                        <div className="text-xs font-medium text-slate-800 mt-1 flex items-center gap-1">
+                          <Calendar className="w-3.5 h-3.5 text-teal-600" />
+                          {appt.client_name || 'Client'} ({appt.appointment_date} at {appt.start_time})
+                        </div>
+                      )}
+                      <div className="text-sm text-slate-700 mt-1 truncate">To: {r.recipient_address || '(no address)'}</div>
+                      <div className="text-xs text-slate-400 mt-0.5">
+                        Scheduled: {formatDate(r.scheduled_send_at)} · Attempted: {formatDate(r.attempted_at)}
+                      </div>
+                      {r.error_details && (
+                        <div className="text-xs text-red-500 mt-1 flex items-start gap-1">
+                          <AlertCircle className="w-3 h-3 shrink-0 mt-0.5" />
+                          {r.error_details}
+                        </div>
                       )}
                     </div>
-                    <div className="text-sm text-slate-700 mt-1 truncate">{r.recipient_address || '(no address)'}</div>
-                    <div className="text-xs text-slate-400 mt-0.5">
-                      Scheduled: {formatDate(r.scheduled_send_at)} · Attempted: {formatDate(r.attempted_at)}
-                    </div>
-                    {r.error_details && (
-                      <div className="text-xs text-red-500 mt-1 flex items-start gap-1">
-                        <AlertCircle className="w-3 h-3 shrink-0 mt-0.5" />
-                        {r.error_details}
-                      </div>
-                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
