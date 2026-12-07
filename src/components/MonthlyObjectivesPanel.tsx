@@ -1,6 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { MONTH_NAMES } from '@/lib/dateUtils';
 import { Check, Plus, Trash2, Lock } from 'lucide-react';
+import { supabase } from '@/lib/supabase';
 
 interface GoalItem {
   id: string;
@@ -50,36 +51,144 @@ export function MonthlyObjectivesPanel({ userId, year, month }: MonthlyObjective
   const [goals, setGoals] = useState<GoalItem[]>([]);
   const [notes, setNotes] = useState('');
   const [newGoalText, setNewGoalText] = useState('');
+  const [syncStatus, setSyncStatus] = useState<'saved' | 'saving' | 'error'>('saved');
 
-  const storageKey = userId ? getStorageKey(userId, year, month) : '';
+  const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
-  // Load strictly scoped to current authenticated userId + YYYY-MM
+  const saveToSupabase = useCallback(
+    async (nextGoals: GoalItem[], nextNotes: string) => {
+      const { data: { session } } = await supabase.auth.getSession();
+      const activeUserId = session?.user?.id || userId;
+      if (!activeUserId) return;
+
+      const ym = `${year}-${String(month + 1).padStart(2, '0')}`;
+      setSyncStatus('saving');
+
+      const { error } = await supabase
+        .from('calendar_monthly_objectives')
+        .upsert(
+          {
+            user_id: activeUserId,
+            month_key: ym,
+            goals: nextGoals,
+            notes: nextNotes,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'user_id,month_key' }
+        );
+
+      if (error) {
+        console.error('Failed to save monthly objectives to Supabase:', error);
+        setSyncStatus('error');
+      } else {
+        setSyncStatus('saved');
+      }
+    },
+    [userId, year, month]
+  );
+
+  const triggerSave = useCallback(
+    (nextGoals: GoalItem[], nextNotes: string, immediate = false) => {
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+
+      if (immediate) {
+        saveToSupabase(nextGoals, nextNotes);
+      } else {
+        setSyncStatus('saving');
+        saveTimeoutRef.current = setTimeout(() => {
+          saveToSupabase(nextGoals, nextNotes);
+        }, 600);
+      }
+    },
+    [saveToSupabase]
+  );
+
+  // Load from Supabase (with localStorage fallback migration) whenever user or month/year changes
   useEffect(() => {
-    if (!storageKey) {
-      setGoals([]);
-      setNotes('');
-      return;
-    }
-    const data = readObjectives(storageKey);
-    setGoals(data.goals);
-    setNotes(data.notes);
-    setNewGoalText('');
-  }, [storageKey]);
+    let isMounted = true;
 
-  function persist(nextGoals: GoalItem[], nextNotes: string) {
-    if (!storageKey) return;
-    try {
-      const payload: StoredObjectives = { goals: nextGoals, notes: nextNotes };
-      localStorage.setItem(storageKey, JSON.stringify(payload));
-    } catch {
-      // Ignore quota errors cleanly
+    async function loadData() {
+      const { data: { session } } = await supabase.auth.getSession();
+      const activeUserId = session?.user?.id || userId;
+      if (!activeUserId) {
+        if (isMounted) {
+          setGoals([]);
+          setNotes('');
+        }
+        return;
+      }
+
+      const ym = `${year}-${String(month + 1).padStart(2, '0')}`;
+
+      const { data, error } = await supabase
+        .from('calendar_monthly_objectives')
+        .select('goals, notes')
+        .eq('user_id', activeUserId)
+        .eq('month_key', ym)
+        .maybeSingle();
+
+      if (!isMounted) return;
+
+      if (data && !error) {
+        setGoals(Array.isArray(data.goals) ? data.goals : []);
+        setNotes(typeof data.notes === 'string' ? data.notes : '');
+        setNewGoalText('');
+        setSyncStatus('saved');
+      } else {
+        // No row in Supabase yet; check old localStorage for migration
+        const oldKey = getStorageKey(activeUserId, year, month);
+        const localData = readObjectives(oldKey);
+
+        if (localData.goals.length > 0 || localData.notes.trim()) {
+          setGoals(localData.goals);
+          setNotes(localData.notes);
+          setNewGoalText('');
+          // Migrate automatically on first load
+          setSyncStatus('saving');
+          const { error: upsertErr } = await supabase
+            .from('calendar_monthly_objectives')
+            .upsert(
+              {
+                user_id: activeUserId,
+                month_key: ym,
+                goals: localData.goals,
+                notes: localData.notes,
+                updated_at: new Date().toISOString(),
+              },
+              { onConflict: 'user_id,month_key' }
+            );
+
+          if (!upsertErr) {
+            setSyncStatus('saved');
+          } else {
+            setSyncStatus('error');
+          }
+        } else {
+          setGoals([]);
+          setNotes('');
+          setNewGoalText('');
+          setSyncStatus('saved');
+        }
+      }
     }
-  }
+
+    loadData();
+
+    return () => {
+      isMounted = false;
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+      }
+    };
+  }, [userId, year, month]);
 
   function handleAddGoal(e: React.FormEvent) {
     e.preventDefault();
     const trimmed = newGoalText.trim();
-    if (!trimmed || !storageKey) return;
+    if (!trimmed) return;
     const item: GoalItem = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       text: trimmed,
@@ -88,24 +197,24 @@ export function MonthlyObjectivesPanel({ userId, year, month }: MonthlyObjective
     const nextGoals = [...goals, item];
     setGoals(nextGoals);
     setNewGoalText('');
-    persist(nextGoals, notes);
+    triggerSave(nextGoals, notes, true);
   }
 
   function handleToggleGoal(id: string) {
     const nextGoals = goals.map(g => (g.id === id ? { ...g, done: !g.done } : g));
     setGoals(nextGoals);
-    persist(nextGoals, notes);
+    triggerSave(nextGoals, notes, true);
   }
 
   function handleDeleteGoal(id: string) {
     const nextGoals = goals.filter(g => g.id !== id);
     setGoals(nextGoals);
-    persist(nextGoals, notes);
+    triggerSave(nextGoals, notes, true);
   }
 
   function handleNotesChange(value: string) {
     setNotes(value);
-    persist(goals, value);
+    triggerSave(goals, value, false);
   }
 
   if (!userId) return null;
@@ -117,7 +226,16 @@ export function MonthlyObjectivesPanel({ userId, year, month }: MonthlyObjective
     >
       {/* Header */}
       <div className="flex items-baseline justify-between gap-2 border-b border-slate-100 pb-2.5">
-        <h3 className="text-sm font-semibold text-slate-800">Monthly Objectives</h3>
+        <div className="flex items-center gap-2">
+          <h3 className="text-sm font-semibold text-slate-800">Monthly Objectives</h3>
+          <span className={`text-[10px] px-1.5 py-0.5 rounded font-medium transition-colors ${
+            syncStatus === 'saving' ? 'bg-amber-50 text-amber-600' :
+            syncStatus === 'error' ? 'bg-red-50 text-red-600' :
+            'bg-emerald-50 text-emerald-600'
+          }`}>
+            {syncStatus === 'saving' ? 'Saving...' : syncStatus === 'error' ? 'Sync error' : 'Saved'}
+          </span>
+        </div>
         <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
           <Lock className="w-3 h-3" />
           <span>{MONTH_NAMES[month]} {year} · Private to you</span>
