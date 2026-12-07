@@ -223,6 +223,7 @@ export function MonthlyView({
           <div className="flex flex-col gap-4 lg:pl-3 min-w-0">
             <MonthlyObjectivesPanel
               userId={currentUser?.id ?? ''}
+              currentUser={currentUser}
               year={centerDate.getFullYear()}
               month={centerDate.getMonth()}
             />

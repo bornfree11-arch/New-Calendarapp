@@ -15,7 +15,9 @@ interface StoredObjectives {
 }
 
 interface MonthlyObjectivesPanelProps {
-  userId: string;
+  userId?: string;
+  currentUser?: { id?: string; email?: string } | null;
+  user?: { id?: string; email?: string } | null;
   year: number;
   month: number; // 0-11
 }
@@ -47,22 +49,59 @@ function readObjectives(key: string): StoredObjectives {
   }
 }
 
-export function MonthlyObjectivesPanel({ userId, year, month }: MonthlyObjectivesPanelProps) {
+async function resolveUserId(
+  userId?: string,
+  currentUser?: { id?: string; email?: string } | null,
+  user?: { id?: string; email?: string } | null
+): Promise<string | null> {
+  if (userId && typeof userId === 'string' && userId.trim()) {
+    return userId.trim();
+  }
+  if (currentUser?.id) return currentUser.id;
+  if (currentUser?.email) return currentUser.email;
+  if (user?.id) return user.id;
+  if (user?.email) return user.email;
+
+  try {
+    const { data: authData } = await supabase.auth.getUser();
+    if (authData?.user?.id) return authData.user.id;
+    if (authData?.user?.email) return authData.user.email;
+  } catch {
+    // ignore
+  }
+
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (sessionData?.session?.user?.id) return sessionData.session.user.id;
+    if (sessionData?.session?.user?.email) return sessionData.session.user.email;
+  } catch {
+    // ignore
+  }
+
+  return null;
+}
+
+export function MonthlyObjectivesPanel({ userId, currentUser, user, year, month }: MonthlyObjectivesPanelProps) {
   const [goals, setGoals] = useState<GoalItem[]>([]);
   const [notes, setNotes] = useState('');
   const [newGoalText, setNewGoalText] = useState('');
   const [syncStatus, setSyncStatus] = useState<'saved' | 'saving' | 'error'>('saved');
+  const [lastErrorMsg, setLastErrorMsg] = useState('');
 
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
   const saveToSupabase = useCallback(
     async (nextGoals: GoalItem[], nextNotes: string) => {
-      const { data: { session } } = await supabase.auth.getSession();
-      const activeUserId = session?.user?.id || userId;
-      if (!activeUserId) return;
+      const activeUserId = await resolveUserId(userId, currentUser, user);
+      if (!activeUserId) {
+        setSyncStatus('error');
+        setLastErrorMsg('No active user found');
+        return;
+      }
 
       const ym = `${year}-${String(month + 1).padStart(2, '0')}`;
       setSyncStatus('saving');
+      setLastErrorMsg('');
 
       const { error } = await supabase
         .from('calendar_monthly_objectives')
@@ -80,11 +119,13 @@ export function MonthlyObjectivesPanel({ userId, year, month }: MonthlyObjective
       if (error) {
         console.error('Failed to save monthly objectives to Supabase:', error);
         setSyncStatus('error');
+        setLastErrorMsg(error.message || 'Unknown error');
       } else {
         setSyncStatus('saved');
+        setLastErrorMsg('');
       }
     },
-    [userId, year, month]
+    [userId, currentUser, user, year, month]
   );
 
   const triggerSave = useCallback(
@@ -111,12 +152,12 @@ export function MonthlyObjectivesPanel({ userId, year, month }: MonthlyObjective
     let isMounted = true;
 
     async function loadData() {
-      const { data: { session } } = await supabase.auth.getSession();
-      const activeUserId = session?.user?.id || userId;
+      const activeUserId = await resolveUserId(userId, currentUser, user);
       if (!activeUserId) {
         if (isMounted) {
           setGoals([]);
           setNotes('');
+          setSyncStatus('saved');
         }
         return;
       }
@@ -137,6 +178,7 @@ export function MonthlyObjectivesPanel({ userId, year, month }: MonthlyObjective
         setNotes(typeof data.notes === 'string' ? data.notes : '');
         setNewGoalText('');
         setSyncStatus('saved');
+        setLastErrorMsg('');
       } else {
         // No row in Supabase yet; check old localStorage for migration
         const oldKey = getStorageKey(activeUserId, year, month);
@@ -163,14 +205,17 @@ export function MonthlyObjectivesPanel({ userId, year, month }: MonthlyObjective
 
           if (!upsertErr) {
             setSyncStatus('saved');
+            setLastErrorMsg('');
           } else {
             setSyncStatus('error');
+            setLastErrorMsg(upsertErr.message || 'Migration failed');
           }
         } else {
           setGoals([]);
           setNotes('');
           setNewGoalText('');
           setSyncStatus('saved');
+          setLastErrorMsg('');
         }
       }
     }
@@ -183,7 +228,7 @@ export function MonthlyObjectivesPanel({ userId, year, month }: MonthlyObjective
         clearTimeout(saveTimeoutRef.current);
       }
     };
-  }, [userId, year, month]);
+  }, [userId, currentUser, user, year, month]);
 
   function handleAddGoal(e: React.FormEvent) {
     e.preventDefault();
@@ -217,8 +262,6 @@ export function MonthlyObjectivesPanel({ userId, year, month }: MonthlyObjective
     triggerSave(goals, value, false);
   }
 
-  if (!userId) return null;
-
   return (
     <section
       aria-label="Monthly Objectives"
@@ -232,8 +275,8 @@ export function MonthlyObjectivesPanel({ userId, year, month }: MonthlyObjective
             syncStatus === 'saving' ? 'bg-amber-50 text-amber-600' :
             syncStatus === 'error' ? 'bg-red-50 text-red-600' :
             'bg-emerald-50 text-emerald-600'
-          }`}>
-            {syncStatus === 'saving' ? 'Saving...' : syncStatus === 'error' ? 'Sync error' : 'Saved'}
+          }`} title={syncStatus === 'error' ? lastErrorMsg : undefined}>
+            {syncStatus === 'saving' ? 'Saving...' : syncStatus === 'error' ? `Save failed: ${lastErrorMsg || 'Unknown error'}` : 'Saved'}
           </span>
         </div>
         <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
