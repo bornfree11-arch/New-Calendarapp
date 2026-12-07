@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useAuth } from '@/context/AuthContext';
-import { saveAppointment, getAppointmentsByDate, getAppointmentsByDateRange, searchAppointments, searchCustomers, buildCompanySnapshot, findMatchingCustomer, saveCustomer, getCustomerById, logCalendarSentEmail, isAppointmentBlockingSlot, getBookingServices } from '@/lib/store';
+import { saveAppointment, getAppointmentsByDate, getAppointmentsByDateRange, searchAppointments, searchCustomers, buildCompanySnapshot, findMatchingCustomer, saveCustomer, getCustomerById, logCalendarSentEmail, isAppointmentBlockingSlot, getBookingServices, normalizeAppointmentStatus } from '@/lib/store';
 import {
   Appointment,
   Profile,
@@ -119,7 +119,13 @@ export function AppointmentForm({
   const [clientEmail, setClientEmail] = useState(appointment?.client_email || '');
   const [notes, setNotes] = useState(appointment?.notes || '');
   const [assignedTo, setAssignedTo] = useState(initialAssignedTo);
-  const [status, setStatus] = useState<AppointmentStatus>(rescheduleMode ? 'Rescheduled' : (appointment?.status || 'Scheduled'));
+  const [status, setStatus] = useState<AppointmentStatus>(() => {
+    if (rescheduleMode) return 'Rescheduled';
+    if (!appointment?.status) return 'Scheduled';
+    const norm = normalizeAppointmentStatus(appointment.status);
+    if (norm === 'no-show') return 'No-Show';
+    return (appointment.status as AppointmentStatus) || 'Scheduled';
+  });
   const [companyId, setCompanyId] = useState<string | null>(() =>
     appointment ? (appointment.company_id || null) : getEmployeeDefaultCompanyId(initialAssignedTo)
   );

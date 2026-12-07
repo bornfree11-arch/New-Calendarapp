@@ -38,7 +38,7 @@ interface AllAppointmentsViewProps {
   onStatusUpdated: () => void;
 }
 
-type StatusFilter = 'all' | 'scheduled' | 'completed' | 'cancelled' | 'rescheduled' | 'past';
+type StatusFilter = 'all' | 'scheduled' | 'completed' | 'cancelled' | 'rescheduled' | 'no-show' | 'past';
 
 interface ToastState {
   type: 'success' | 'error';
@@ -50,6 +50,8 @@ const STATUS_BADGE: Record<string, string> = {
   completed: 'bg-green-50 text-green-700 border-green-200',
   cancelled: 'bg-red-50 text-red-700 border-red-200',
   'no-show': 'bg-amber-50 text-amber-700 border-amber-200',
+  'no_show': 'bg-amber-50 text-amber-700 border-amber-200',
+  'not_shown': 'bg-amber-50 text-amber-700 border-amber-200',
   rescheduled: 'bg-purple-50 text-purple-700 border-purple-200',
 };
 
@@ -223,6 +225,7 @@ export function AllAppointmentsView({
       completed: baseFiltered.filter((a) => matchesStatusFilter(a, 'completed', nowMs)).length,
       cancelled: baseFiltered.filter((a) => matchesStatusFilter(a, 'cancelled', nowMs)).length,
       rescheduled: baseFiltered.filter((a) => matchesStatusFilter(a, 'rescheduled', nowMs)).length,
+      noShow: baseFiltered.filter((a) => matchesStatusFilter(a, 'no-show', nowMs)).length,
       past: baseFiltered.filter((a) => matchesStatusFilter(a, 'past', nowMs)).length,
     };
   }, [baseFiltered, nowMs]);
@@ -244,7 +247,7 @@ export function AllAppointmentsView({
     personalOnly;
 
   return (
-    <div className="min-h-screen bg-slate-50">
+    <div className="w-full flex-1">
       {toast && (
         <div
           role="alert"
@@ -342,8 +345,9 @@ export function AllAppointmentsView({
                   { key: 'all', label: 'All', count: counts.all },
                   { key: 'scheduled', label: 'Pending / Scheduled', count: counts.scheduled },
                   { key: 'completed', label: 'Completed', count: counts.completed },
-                  { key: 'cancelled', label: 'Cancelled', count: counts.cancelled },
+                  { key: 'no-show', label: 'No-Show', count: counts.noShow },
                   { key: 'rescheduled', label: 'Rescheduled', count: counts.rescheduled },
+                  { key: 'cancelled', label: 'Cancelled', count: counts.cancelled },
                   { key: 'past', label: 'Past Appointments', count: counts.past },
                 ] as const
               ).map((pill) => (
@@ -458,6 +462,7 @@ export function AllAppointmentsView({
                 const isCompleted = normStatus === 'completed';
                 const isCancelled = normStatus === 'cancelled';
                 const isRescheduled = normStatus === 'rescheduled';
+                const isNoShow = normStatus === 'no-show';
 
                 return (
                   <div
@@ -565,6 +570,21 @@ export function AllAppointmentsView({
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         Completed
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isUpdating || isNoShow}
+                        onClick={(e) => handleQuickStatus(e, appt, 'No-show')}
+                        className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
+                          isNoShow
+                            ? 'bg-amber-100 text-amber-800 border-amber-300 cursor-default'
+                            : 'bg-white hover:bg-amber-50 text-amber-700 border-slate-200 hover:border-amber-300 disabled:opacity-50'
+                        }`}
+                        title="Mark No-Show"
+                      >
+                        <AlertCircle className="w-3.5 h-3.5" />
+                        No-Show
                       </button>
 
                       <button

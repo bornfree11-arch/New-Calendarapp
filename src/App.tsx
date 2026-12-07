@@ -32,11 +32,13 @@ import { FocusModeWindow } from '@/screens/FocusModeWindow';
 import { AppHeader } from '@/components/AppHeader';
 import { AppSidebar } from '@/components/AppSidebar';
 import { YearSidebar } from '@/components/YearSidebar';
+import { PlannerBinder } from '@/components/PlannerBinder';
+import { ColorLegend } from '@/components/ColorLegend';
 import { TimerExpiredPopup } from '@/components/TimerExpiredPopup';
 import { useFocusSession } from '@/lib/useFocusSession';
 import { useAppointmentAlerts } from '@/lib/useAppointmentAlerts';
 import { getNotificationPermission, requestNotificationPermission } from '@/lib/alerts';
-import { addDays, parseDateISO, formatDateISO, formatTime12, isEmbedded } from '@/lib/dateUtils';
+import { addDays, parseDateISO, formatDateISO, formatTime12, isEmbedded, getDaysInMonth } from '@/lib/dateUtils';
 import { parsePublicBookingRoute } from '@/lib/bookingUtils';
 import { PublicBookingPage } from '@/screens/PublicBookingPage';
 import { PublicManagePage } from '@/screens/PublicManagePage';
@@ -210,6 +212,15 @@ function AppContent() {
     setView('daily');
   }
 
+  function handleSelectMonth(monthIdx: number) {
+    setSelectedDate((prev) => {
+      const year = prev.getFullYear();
+      const maxDay = getDaysInMonth(year, monthIdx);
+      const day = Math.min(prev.getDate(), maxDay);
+      return new Date(year, monthIdx, day);
+    });
+  }
+
   function handleSlotClick(date: Date, startTime: string) {
     setFormState({ open: true, appointment: null, date, startTime, rescheduleMode: false });
     setDetailsAppointment(null);
@@ -323,7 +334,14 @@ function AppContent() {
             dataVersion={dataVersion}
           />
 
-          <main className="flex-1 min-w-0">
+          <main className="flex-1 min-w-0 flex flex-col">
+            <PlannerBinder
+              activeMonth={selectedDate.getMonth()}
+              activeYear={selectedDate.getFullYear()}
+              onSelectMonth={handleSelectMonth}
+              footer={<ColorLegend profiles={profiles} />}
+              embedded={embedded}
+            >
           {(focusSession.halfwayAlertTask || focusSession.completionAlertTask || upcomingAlerts.length > 0) && (
             <div className="sticky top-14 z-20">
               {focusSession.halfwayAlertTask && (
@@ -441,6 +459,8 @@ function AppContent() {
 
           {view === 'monthly' && (
             <MonthlyView
+              activeDate={selectedDate}
+              onMonthChange={setSelectedDate}
               onSelectDate={handleSelectDate}
               onOpenTasks={() => setView('tasks')}
               onOpenTask={(id) => { setTaskModalId(id); setTaskModalIsNew(false); }}
@@ -482,6 +502,7 @@ function AppContent() {
               onStatusUpdated={() => setDataVersion(v => v + 1)}
             />
           )}
+            </PlannerBinder>
           </main>
         </div>
       </div>

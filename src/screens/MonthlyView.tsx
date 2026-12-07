@@ -1,11 +1,11 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { getProfiles, getAppointmentsByDateRange, getTasksByDateRange } from '@/lib/store';
-import { Appointment, Profile } from '@/types';
+import { Appointment, Profile, Task } from '@/types';
 import { MonthCalendar } from '@/components/MonthCalendar';
-import { ColorLegend } from '@/components/ColorLegend';
 import { CompactTaskList } from '@/components/CompactTaskList';
-import { Task } from '@/types';
+import { MonthlyObjectivesPanel } from '@/components/MonthlyObjectivesPanel';
+import { SpiralSpine } from '@/components/PlannerBinder';
 import {
   addMonths,
   formatDateISO,
@@ -19,6 +19,8 @@ import {
 } from 'lucide-react';
 
 interface MonthlyViewProps {
+  activeDate?: Date;
+  onMonthChange?: (date: Date) => void;
   onSelectDate: (date: Date) => void;
   onOpenTasks: () => void;
   onOpenTask: (taskId: string) => void;
@@ -27,6 +29,8 @@ interface MonthlyViewProps {
 }
 
 export function MonthlyView({
+  activeDate,
+  onMonthChange,
   onSelectDate,
   onOpenTasks,
   onOpenTask,
@@ -34,7 +38,17 @@ export function MonthlyView({
   dataVersion,
 }: MonthlyViewProps) {
   const { profile: currentUser } = useAuth();
-  const [centerDate, setCenterDate] = useState(new Date());
+  const [internalDate, setInternalDate] = useState(new Date());
+  const centerDate = activeDate ?? internalDate;
+
+  const setCenterDate = useCallback(
+    (next: Date) => {
+      setInternalDate(next);
+      onMonthChange?.(next);
+    },
+    [onMonthChange],
+  );
+
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -107,11 +121,13 @@ export function MonthlyView({
   }
 
   return (
-    <div className="min-h-screen bg-slate-50">
-      <div className={`max-w-[1600px] mx-auto ${embedded ? 'px-2 lg:px-3 py-2' : 'px-4 lg:px-6 py-4'}`}>
-        <div className="flex flex-col items-center justify-center mb-4 gap-2">
-          <div className="flex items-center gap-3">
+    <div className="w-full flex-1 flex flex-col">
+      <div className={`w-full flex-1 flex flex-col ${embedded ? 'px-2 lg:px-3 py-2.5' : 'px-3 lg:px-6 py-4'}`}>
+        {/* Month Navigation Header */}
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4 pb-3 border-b border-slate-200/80">
+          <div className="flex items-center gap-2 sm:gap-3">
             <button
+              type="button"
               onClick={() => handleMonthNav(-1)}
               className="w-9 h-9 flex items-center justify-center rounded-lg border border-slate-200 bg-white hover:bg-slate-50 transition"
               aria-label="Previous month"
@@ -122,6 +138,7 @@ export function MonthlyView({
               {MONTH_NAMES[centerDate.getMonth()]} {centerDate.getFullYear()}
             </h2>
             <button
+              type="button"
               onClick={() => handleMonthNav(1)}
               className="w-9 h-9 flex items-center justify-center rounded-lg border border-slate-200 bg-white hover:bg-slate-50 transition"
               aria-label="Next month"
@@ -130,6 +147,7 @@ export function MonthlyView({
             </button>
           </div>
           <button
+            type="button"
             onClick={handleToday}
             className="px-4 py-1.5 text-sm font-medium text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition"
           >
@@ -143,82 +161,80 @@ export function MonthlyView({
           </div>
         )}
 
-        <div className={`grid gap-4 ${isMobile ? 'grid-cols-1' : 'grid-cols-[1fr_1.6fr_1fr]'}`}>
-          {!isMobile && (
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
+        {/* Two-Page Spiral Planner Spread */}
+        <div className={`flex-1 grid gap-4 lg:gap-0 items-stretch ${isMobile ? 'grid-cols-1' : 'lg:grid-cols-[1.55fr_auto_1fr]'}`}>
+          {/* Left Page: Main Monthly Calendar Grid + Compact Prev/Next Previews */}
+          <div className="flex flex-col gap-4 lg:pr-3 min-w-0">
+            <div className="bg-white/90 rounded-xl border border-slate-200/90 p-3 sm:p-4 lg:p-5">
+              {loading && (
+                <div className="text-center py-6 text-slate-400 text-sm flex items-center justify-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Loading calendar...
+                </div>
+              )}
               <MonthCalendar
-                year={prevMonth.getFullYear()}
-                month={prevMonth.getMonth()}
+                year={centerDate.getFullYear()}
+                month={centerDate.getMonth()}
                 appointments={appointments}
                 profiles={profiles}
                 tasks={tasks}
                 selectedDate={selectedDate}
                 onDateClick={handleDateClick}
-                onHeaderClick={() => handleSideMonthClick(prevMonth)}
-                compact
+                onTaskClick={onOpenTask}
               />
             </div>
-          )}
 
-          <div className="bg-white rounded-xl border border-slate-200 p-4 lg:p-6">
-            {loading && (
-              <div className="text-center py-8 text-slate-400 text-sm flex items-center justify-center gap-2">
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Loading calendar...
+            {!isMobile && (
+              <div className="grid grid-cols-2 gap-3">
+                <div className="bg-white/90 rounded-xl border border-slate-200/90 p-3.5">
+                  <MonthCalendar
+                    year={prevMonth.getFullYear()}
+                    month={prevMonth.getMonth()}
+                    appointments={appointments}
+                    profiles={profiles}
+                    tasks={tasks}
+                    selectedDate={selectedDate}
+                    onDateClick={handleDateClick}
+                    onHeaderClick={() => handleSideMonthClick(prevMonth)}
+                    compact
+                  />
+                </div>
+                <div className="bg-white/90 rounded-xl border border-slate-200/90 p-3.5">
+                  <MonthCalendar
+                    year={nextMonth.getFullYear()}
+                    month={nextMonth.getMonth()}
+                    appointments={appointments}
+                    profiles={profiles}
+                    tasks={tasks}
+                    selectedDate={selectedDate}
+                    onDateClick={handleDateClick}
+                    onHeaderClick={() => handleSideMonthClick(nextMonth)}
+                    compact
+                  />
+                </div>
               </div>
             )}
-            <MonthCalendar
+          </div>
+
+          {/* Center Spine Crease & Metallic Spiral Rings */}
+          {!isMobile && <SpiralSpine ringCount={15} />}
+
+          {/* Right Page: Private Monthly Objectives + Compact Task List */}
+          <div className="flex flex-col gap-4 lg:pl-3 min-w-0">
+            <MonthlyObjectivesPanel
+              userId={currentUser?.id ?? ''}
               year={centerDate.getFullYear()}
               month={centerDate.getMonth()}
-              appointments={appointments}
-              profiles={profiles}
-              tasks={tasks}
-              selectedDate={selectedDate}
-              onDateClick={handleDateClick}
-              onTaskClick={onOpenTask}
+            />
+
+            <CompactTaskList
+              onOpenTask={onOpenTask}
+              onOpenTasksScreen={onOpenTasks}
+              onNewTask={onNewTask}
+              dataVersion={dataVersion}
             />
           </div>
-
-          {!isMobile && (
-            <div className="space-y-4">
-              <div className="bg-white rounded-xl border border-slate-200 p-4">
-                <MonthCalendar
-                  year={nextMonth.getFullYear()}
-                  month={nextMonth.getMonth()}
-                  appointments={appointments}
-                  profiles={profiles}
-                  tasks={tasks}
-                  selectedDate={selectedDate}
-                  onDateClick={handleDateClick}
-                  onHeaderClick={() => handleSideMonthClick(nextMonth)}
-                  compact
-                />
-              </div>
-            </div>
-          )}
         </div>
-
-        {isMobile && (
-          <div className="mt-4">
-            <ColorLegend profiles={profiles} />
-          </div>
-        )}
-
-        {!isMobile && (
-          <div className="mt-4 flex items-start gap-4">
-            <div className="flex-1 max-w-md">
-              <CompactTaskList
-                onOpenTask={onOpenTask}
-                onOpenTasksScreen={onOpenTasks}
-                onNewTask={onNewTask}
-                dataVersion={dataVersion}
-              />
-            </div>
-            <div className="w-56 shrink-0 ml-auto">
-              <ColorLegend profiles={profiles} />
-            </div>
-          </div>
-        )}
       </div>
     </div>
   );

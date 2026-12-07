@@ -40,7 +40,7 @@ export interface AppointmentTypeMapping {
 }
 
 export type AppointmentType = 'Tax/Accounting' | 'ACA' | 'Medicare' | 'Life' | 'Other';
-export type AppointmentStatus = 'Scheduled' | 'Completed' | 'Cancelled' | 'No-show' | 'Rescheduled';
+export type AppointmentStatus = 'Scheduled' | 'Completed' | 'No-Show' | 'Rescheduled' | 'Cancelled' | 'No-show';
 export type DurationMinutes = number;
 export type RecurrenceRule = 'none' | 'weekly' | 'monthly' | 'yearly';
 export type ServiceAllowedFormat = 'in_person' | 'phone' | 'both';
@@ -195,9 +195,9 @@ export const APPOINTMENT_TYPES: AppointmentType[] = [
 export const APPOINTMENT_STATUSES: AppointmentStatus[] = [
   'Scheduled',
   'Completed',
-  'Cancelled',
-  'No-show',
+  'No-Show',
   'Rescheduled',
+  'Cancelled',
 ];
 
 export const DURATIONS: number[] = [15, 30, 45, 60, 90, 120];

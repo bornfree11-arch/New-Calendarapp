@@ -45,7 +45,7 @@ export function normalizeAppointmentStatus(status?: string | null): string {
   if (s === 'pending' || s === 'scheduled' || s === 'active' || s === 'confirmed') return 'scheduled';
   if (s === 'completed') return 'completed';
   if (s === 'rescheduled') return 'rescheduled';
-  if (s === 'no-show' || s === 'noshow' || s === 'no_show') return 'no-show';
+  if (s === 'no-show' || s === 'noshow' || s === 'no_show' || s === 'not_shown' || s === 'no-show' || s === 'not-shown') return 'no-show';
   return s;
 }
 
@@ -57,7 +57,7 @@ export function formatAppointmentStatusLabel(status?: string | null): string {
   if (s === 'scheduled') return 'Scheduled';
   if (s === 'completed') return 'Completed';
   if (s === 'rescheduled') return 'Rescheduled';
-  if (s === 'no-show' || s === 'noshow' || s === 'no_show') return 'No-show';
+  if (s === 'no-show' || s === 'noshow' || s === 'no_show' || s === 'not_shown' || s === 'not shown' || s === 'not-shown') return 'No-Show';
   return raw || 'Unknown';
 }
 
@@ -94,6 +94,11 @@ function buildStatusCandidates(targetStatus: AppointmentStatus, existingStatus?:
       add('scheduled');
       add('pending');
     }
+  } else if (lowerTarget === 'no-show' || lowerTarget === 'noshow' || lowerTarget === 'no_show' || lowerTarget === 'not_shown' || lowerTarget === 'not shown' || lowerTarget === 'not-shown') {
+    add('No-show');
+    add('no-show');
+    add('no_show');
+    add('not_shown');
   } else {
     if (preferLower) {
       add(lowerTarget);
@@ -403,6 +408,12 @@ export async function saveAppointment(appt: Partial<Appointment> & { id?: string
   }
   if ('is_personal' in appt) {
     payload.is_personal = Boolean(appt.is_personal);
+  }
+  if (payload.status) {
+    const norm = normalizeAppointmentStatus(payload.status as string);
+    if (norm === 'no-show') {
+      payload.status = 'No-show';
+    }
   }
 
   const nowIso = new Date().toISOString();

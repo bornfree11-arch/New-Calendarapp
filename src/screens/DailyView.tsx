@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { getProfiles, getAppointmentsByDate, getTasks } from '@/lib/store';
-import { Appointment, Profile, AppointmentStatus, isLightColor, Task, TaskStatus } from '@/types';
+import { Appointment, Profile, isLightColor, Task, TaskStatus } from '@/types';
 import {
   DAY_NAMES_FULL,
   formatDateISO,
@@ -12,7 +12,7 @@ import {
   isEmbedded,
   isToday,
 } from '@/lib/dateUtils';
-import { ColorLegend } from '@/components/ColorLegend';
+import { SpiralSpine } from '@/components/PlannerBinder';
 import { CATEGORY_COLORS, STATUS_COLORS } from '@/components/TaskDetailsModal';
 import {
   ChevronLeft,
@@ -40,11 +40,15 @@ interface DailyViewProps {
   dataVersion: number;
 }
 
-const STATUS_BORDER: Record<AppointmentStatus, string> = {
+const STATUS_BORDER: Record<string, string> = {
   'Scheduled': 'ring-1 ring-slate-200',
   'Completed': 'ring-1 ring-green-300',
   'Cancelled': 'ring-1 ring-red-300 opacity-60',
   'No-show': 'ring-1 ring-amber-300',
+  'no-show': 'ring-1 ring-amber-300',
+  'no_show': 'ring-1 ring-amber-300',
+  'Not_Shown': 'ring-1 ring-amber-300',
+  'not_shown': 'ring-1 ring-amber-300',
   'Rescheduled': 'ring-1 ring-purple-300',
 };
 
@@ -218,13 +222,13 @@ export function DailyView({
   }
 
   return (
-    <div className="min-h-screen bg-slate-50">
-      <div className={`w-full ${embedded ? 'px-2 py-2' : 'px-3 lg:px-4 py-3'}`}>
-        <div className="flex flex-col lg:flex-row items-start gap-3 lg:gap-4">
-          {/* Center Column: Daily Header & Hourly Time Grid */}
-          <div className="w-full flex-1 min-w-0">
-            <div className="sticky top-14 z-10 bg-slate-50/95 backdrop-blur-sm pb-3">
-              <div className={`bg-white rounded-xl border border-slate-200 ${embedded ? 'px-2.5 py-2' : 'px-3 sm:px-4 py-2.5'}`}>
+    <div className="w-full flex-1 flex flex-col">
+      <div className={`w-full flex-1 flex flex-col ${embedded ? 'px-2 py-2' : 'px-3 lg:px-5 py-3.5'}`}>
+        <div className="flex-1 flex flex-col lg:flex-row items-stretch gap-3 lg:gap-0">
+          {/* Left Page: Daily Header & Hourly Time Grid */}
+          <div className="w-full lg:flex-[3] min-w-0 lg:pr-3 flex flex-col">
+            <div className="sticky top-14 z-10 bg-[#FCFBF9]/95 backdrop-blur-sm pb-3">
+              <div className={`bg-white/95 rounded-xl border border-slate-200 ${embedded ? 'px-2.5 py-2' : 'px-3 sm:px-4 py-2.5'}`}>
                 <div className="flex items-center justify-between gap-2">
                   {/* Far Left: Monthly navigation link */}
                   <div className="shrink-0 sm:flex-1 flex justify-start">
@@ -294,7 +298,7 @@ export function DailyView({
               </div>
             )}
 
-            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+            <div className="bg-white/95 rounded-xl border border-slate-200 overflow-hidden">
               {loading ? (
                 <div className="text-center py-12 text-slate-400 flex items-center justify-center gap-2">
                   <Loader2 className="w-5 h-5 animate-spin" />
@@ -350,10 +354,12 @@ export function DailyView({
             </div>
           </div>
 
-          {/* Right Column: Coworkers Legend & Tasks Panel */}
-          <aside className="w-full lg:w-80 xl:w-96 shrink-0 lg:sticky lg:top-[72px] flex flex-col gap-3 lg:gap-4 lg:max-h-[calc(100dvh-88px)]">
-            <ColorLegend profiles={profiles} />
-            <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-col flex-1 min-h-0">
+          {/* Center Spine Crease & Metallic Spiral Rings */}
+          <SpiralSpine ringCount={16} />
+
+          {/* Right Page: Tasks Panel */}
+          <aside className="w-full lg:flex-[2] min-w-0 lg:pl-3 lg:sticky lg:top-[72px] lg:self-start flex flex-col gap-3 lg:gap-4 lg:max-h-[calc(100dvh-110px)]">
+            <div className="bg-white/95 rounded-xl border border-slate-200 p-4 flex flex-col flex-1 min-h-0">
               <div className="flex items-center justify-between mb-3 shrink-0">
                 <div className="flex items-center gap-2">
                   <h3 className="text-sm font-semibold text-slate-700">Tasks</h3>
@@ -372,23 +378,23 @@ export function DailyView({
               </div>
 
               <div className="overflow-y-auto flex-1 min-h-0">
-                {pastDueTasks.length > 0 && (
-                  <div className="mb-3">
-                    <h4 className="text-xs font-semibold text-red-600 mb-1.5 uppercase tracking-wide">Past Due</h4>
-                    <div className="space-y-2">
-                      {pastDueTasks.map(task => (
-                        <TaskPanelItem key={task.id} task={task} overdue onTaskClick={onTaskClick} />
-                      ))}
-                    </div>
-                  </div>
-                )}
-
                 {todayTasks.length > 0 && (
                   <div className="mb-3">
                     <h4 className="text-xs font-semibold text-slate-600 mb-1.5 uppercase tracking-wide">Today</h4>
                     <div className="space-y-2">
                       {todayTasks.map(task => (
                         <TaskPanelItem key={task.id} task={task} onTaskClick={onTaskClick} />
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {pastDueTasks.length > 0 && (
+                  <div className="mb-3">
+                    <h4 className="text-xs font-semibold text-red-600 mb-1.5 uppercase tracking-wide">Past Due</h4>
+                    <div className="space-y-2">
+                      {pastDueTasks.map(task => (
+                        <TaskPanelItem key={task.id} task={task} overdue onTaskClick={onTaskClick} />
                       ))}
                     </div>
                   </div>

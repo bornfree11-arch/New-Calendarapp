@@ -17,6 +17,7 @@ interface AppointmentDetailsProps {
   onClose: () => void;
   onCustomerLinked?: (customerId: string) => void;
   onSeriesChanged?: () => void;
+  onStatusUpdated?: () => void;
 }
 
 const STATUS_BADGE: Record<string, string> = {
@@ -24,6 +25,8 @@ const STATUS_BADGE: Record<string, string> = {
   completed: 'bg-green-100 text-green-700',
   cancelled: 'bg-red-100 text-red-700',
   'no-show': 'bg-amber-100 text-amber-700',
+  'no_show': 'bg-amber-100 text-amber-700',
+  'not_shown': 'bg-amber-100 text-amber-700',
   rescheduled: 'bg-purple-100 text-purple-700',
 };
 
@@ -38,6 +41,7 @@ export function AppointmentDetails({
   onClose,
   onCustomerLinked,
   onSeriesChanged,
+  onStatusUpdated,
 }: AppointmentDetailsProps) {
   const { profile: currentUser } = useAuth();
   const isPersonal = Boolean(appointment.is_personal);
@@ -58,6 +62,7 @@ export function AppointmentDetails({
   const [linkLoading, setLinkLoading] = useState(false);
   const [seriesAction, setSeriesAction] = useState<'delete' | 'cancel' | null>(null);
   const [seriesLoading, setSeriesLoading] = useState(false);
+  const [statusUpdating, setStatusUpdating] = useState(false);
   const [seriesError, setSeriesError] = useState('');
 
   async function handleSendReminder() {
@@ -362,6 +367,53 @@ export function AppointmentDetails({
                 )}
               </div>
             )}
+          </div>
+
+          {/* Quick status update selector */}
+          <div className="border border-slate-200 bg-slate-50/70 rounded-xl p-3 space-y-2">
+            <div className="text-xs font-semibold text-slate-600 uppercase tracking-wide">Quick Status Update</div>
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  { label: 'Scheduled', value: 'Scheduled', color: 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100' },
+                  { label: 'Completed', value: 'Completed', color: 'bg-green-50 text-green-700 border-green-200 hover:bg-green-100' },
+                  { label: 'No-Show', value: 'No-show', color: 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100' },
+                  { label: 'Rescheduled', value: 'Rescheduled', color: 'bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100' },
+                  { label: 'Cancelled', value: 'Cancelled', color: 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100' },
+                ] as const
+              ).map((st) => {
+                const isCurrent = normalizeAppointmentStatus(appointment.status) === normalizeAppointmentStatus(st.value);
+                return (
+                  <button
+                    key={st.value}
+                    type="button"
+                    disabled={statusUpdating || isCurrent}
+                    onClick={async () => {
+                      setStatusUpdating(true);
+                      setSeriesError('');
+                      try {
+                        const updated = await updateAppointmentStatus(appointment.id, st.value as AppointmentStatus, currentUser?.id || null);
+                        appointment.status = updated.status;
+                        setStatusUpdating(false);
+                        onStatusUpdated?.();
+                        onSeriesChanged?.();
+                      } catch (err) {
+                        setSeriesError(err instanceof Error ? err.message : 'Failed to update status.');
+                        setStatusUpdating(false);
+                      }
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition flex items-center gap-1 ${
+                      isCurrent
+                        ? 'bg-slate-800 text-white border-slate-800 cursor-default shadow-xs'
+                        : `${st.color} disabled:opacity-50`
+                    }`}
+                  >
+                    {statusUpdating && isCurrent && <Loader2 className="w-3 h-3 animate-spin" />}
+                    {st.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {/* Date and time */}
