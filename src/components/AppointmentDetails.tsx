@@ -140,6 +140,25 @@ export function AppointmentDetails({
     setSmsStatus('sending');
     setSmsError('');
     try {
+      const smsApptPayload = {
+        id: appointment.id,
+        appointment_date: appointment.appointment_date,
+        start_time: appointment.start_time,
+        end_time: appointment.end_time,
+        appointment_type: appointment.appointment_type,
+        title: appointment.title ?? null,
+        meeting_type: appointment.meeting_type ?? 'in_person',
+        client_name: appointment.client_name,
+        client_phone: isPersonal ? '' : appointment.client_phone,
+        client_email: isPersonal ? '' : appointment.client_email,
+        notes: appointment.notes,
+        assigned_to: appointment.assigned_to,
+        created_by: appointment.created_by,
+        is_personal: isPersonal,
+        customer_id: isPersonal ? null : (linkedCustomerId || appointment.customer_id || null),
+        company_id: appointment.company_id || null,
+        company_snapshot: appointment.company_snapshot,
+      };
       const { data, error } = await supabase.functions.invoke('send-reminder', {
         method: 'POST',
         body: JSON.stringify({
@@ -147,23 +166,7 @@ export function AppointmentDetails({
           channel: 'sms',
           recipient_type: isPersonal ? 'coworker' : 'client',
           recipient_address: targetPhone,
-          appointment: {
-            id: appointment.id,
-            appointment_date: appointment.appointment_date,
-            start_time: appointment.start_time,
-            end_time: appointment.end_time,
-            appointment_type: appointment.appointment_type,
-            client_name: appointment.client_name,
-            client_phone: isPersonal ? '' : appointment.client_phone,
-            client_email: isPersonal ? '' : appointment.client_email,
-            notes: appointment.notes,
-            assigned_to: appointment.assigned_to,
-            created_by: appointment.created_by,
-            is_personal: isPersonal,
-            customer_id: isPersonal ? null : (linkedCustomerId || appointment.customer_id || null),
-            company_id: appointment.company_id || null,
-            company_snapshot: appointment.company_snapshot,
-          },
+          appointment: smsApptPayload,
           profile: ownerProfile
             ? { full_name: ownerProfile.full_name, email: ownerProfile.email, phone: ownerProfile.phone }
             : null,
@@ -184,6 +187,33 @@ export function AppointmentDetails({
             body: `WhatsApp confirmation sent to ${appointment.client_name} (${appointment.client_phone}) for ${formatDateMMDDYYYY(appointment.appointment_date)} at ${formatTime12(appointment.start_time)}.`,
             status: 'sent',
           });
+        }
+        if (!isPersonal && (profile?.notify_day_of_whatsapp || profile?.notify_20min_before)) {
+          try {
+            await supabase.functions.invoke('send-reminder', {
+              method: 'POST',
+              body: JSON.stringify({
+                manual: true,
+                channel: 'sms',
+                recipient_type: 'coworker',
+                best_effort: true,
+                recipient_address: profile?.phone || '',
+                appointment: smsApptPayload,
+                profile: profile
+                  ? {
+                      id: profile.id,
+                      full_name: profile.full_name,
+                      email: profile.email,
+                      phone: profile.phone,
+                      notify_day_of_whatsapp: profile.notify_day_of_whatsapp,
+                      notify_20min_before: profile.notify_20min_before,
+                    }
+                  : null,
+              }),
+            });
+          } catch {
+            // Staff reminder failure must not block customer notification status
+          }
         }
         setSmsStatus('sent');
       } else if (data?.status === 'skipped') {

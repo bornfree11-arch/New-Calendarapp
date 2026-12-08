@@ -60,6 +60,25 @@ interface ProfileRow {
   phone?: string | null;
   role?: string;
   status?: string;
+  notify_day_of_whatsapp?: boolean | null;
+  notify_20min_before?: boolean | null;
+}
+
+interface ResolvedStaffUser {
+  id: string | null;
+  full_name: string;
+  email: string;
+  phone: string | null;
+  notify_day_of_whatsapp: boolean;
+  notify_20min_before: boolean;
+}
+
+interface UserConfTemplateData {
+  userFirstname: string;
+  type: string;
+  customerName: string;
+  date: string;
+  time: string;
 }
 
 type BookingEvent = "booked" | "rescheduled" | "cancelled";
@@ -215,6 +234,116 @@ interface BirdTemplateData {
   appointmentTime: string;
 }
 
+function sanitizeTemplateParam(value: string): string {
+  return (value || "").replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
+}
+
+function buildUserConfTemplate(
+  appt: AppointmentRow,
+  serviceName: string,
+  staffFullName?: string | null,
+): UserConfTemplateData {
+  const cleanedStaff = sanitizeTemplateParam(staffFullName || "");
+  const userFirstname = cleanedStaff ? cleanedStaff.split(/\s+/)[0] || "Team" : "Team";
+
+  const formatLabel = appt.meeting_type === "phone"
+    ? "Phone"
+    : appt.meeting_type === "in_person"
+      ? "In-Person"
+      : "";
+  const categoryLabel = sanitizeTemplateParam(serviceName || appt.title || appt.appointment_type || "");
+  const type = categoryLabel && formatLabel
+    ? `${categoryLabel} (${formatLabel})`
+    : categoryLabel || formatLabel || "Scheduled";
+
+  const customerName = sanitizeTemplateParam(appt.client_name || "") || "Client";
+  const date = formatDateMMDDYYYY(appt.appointment_date);
+  const time = formatTime12(appt.start_time);
+
+  return {
+    userFirstname,
+    type,
+    customerName,
+    date,
+    time,
+  };
+}
+
+async function resolveStaffUser(
+  targetUserId: string | null | undefined,
+  assignedProfile: ProfileRow | null,
+): Promise<ResolvedStaffUser> {
+  let profileRec: ProfileRow | null = assignedProfile;
+  if (!profileRec && targetUserId) {
+    try {
+      const { data } = await supabase
+        .from("profiles")
+        .select("id, full_name, email, phone, role, status, notify_day_of_whatsapp, notify_20min_before")
+        .eq("id", targetUserId)
+        .maybeSingle<ProfileRow>();
+      if (data) profileRec = data;
+    } catch {
+      // Ignore profile lookup errors
+    }
+  }
+
+  let appUserRec: Record<string, unknown> | null = null;
+  if (targetUserId) {
+    try {
+      const { data } = await supabase
+        .from("app_users")
+        .select("*")
+        .eq("id", targetUserId)
+        .maybeSingle<Record<string, unknown>>();
+      if (data) appUserRec = data;
+    } catch {
+      // Shared table app_users may not exist in all environments
+    }
+  }
+
+  const lookupEmail = (profileRec?.email || "").trim().toLowerCase();
+  if (!appUserRec && lookupEmail) {
+    try {
+      const { data } = await supabase
+        .from("app_users")
+        .select("*")
+        .ilike("email", lookupEmail)
+        .maybeSingle<Record<string, unknown>>();
+      if (data) appUserRec = data;
+    } catch {
+      // Ignore app_users email fallback lookup errors
+    }
+  }
+
+  const profilePhone = typeof profileRec?.phone === "string" ? profileRec.phone.trim() : "";
+  const appUserPhone = typeof appUserRec?.phone === "string" ? appUserRec.phone.trim() : "";
+
+  const resolvedPhone =
+    (profilePhone && !isDummyPhoneNumber(profilePhone) ? profilePhone : null) ||
+    (appUserPhone && !isDummyPhoneNumber(appUserPhone) ? appUserPhone : null);
+
+  const appUserName =
+    (typeof appUserRec?.full_name === "string" && appUserRec.full_name.trim()) ||
+    (typeof appUserRec?.name === "string" && appUserRec.name.trim()) ||
+    "";
+
+  const fullName = (profileRec?.full_name || appUserName || "").trim();
+  const email = (
+    profileRec?.email ||
+    (typeof appUserRec?.email === "string" ? appUserRec.email : "") ||
+    ""
+  ).trim();
+
+  return {
+    id: targetUserId || profileRec?.id || null,
+    full_name: fullName,
+    email,
+    phone: resolvedPhone,
+    notify_day_of_whatsapp: Boolean(profileRec?.notify_day_of_whatsapp ?? appUserRec?.notify_day_of_whatsapp),
+    notify_20min_before: Boolean(profileRec?.notify_20min_before ?? appUserRec?.notify_20min_before),
+  };
+}
+
 async function sendBirdWhatsApp(
   toPhone: string,
   templateData: BirdTemplateData,
@@ -257,6 +386,75 @@ async function sendBirdWhatsApp(
                 { type: "text", name: "appointment_time", text: templateData.appointmentTime },
                 { type: "text", name: "company_address", text: templateData.companyAddress },
                 { type: "text", name: "callback_number", text: templateData.callbackNumber },
+              ],
+            },
+          ],
+        },
+      }),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      return { success: false, error: `Bird API error (${res.status}): ${errText}` };
+    }
+
+    let birdMessageId: string | null = null;
+    try {
+      const resJson = await res.json();
+      birdMessageId = resJson?.id || null;
+    } catch {
+      // Response was not JSON — proceed without message ID
+    }
+    return { success: true, birdMessageId };
+  } catch (err: unknown) {
+    return { success: false, error: err instanceof Error ? err.message : "Unknown Bird API error." };
+  }
+}
+
+async function sendBirdUserConf(
+  toPhone: string,
+  templateData: UserConfTemplateData,
+): Promise<{ success: boolean; birdMessageId?: string | null; skipped?: boolean; error?: string }> {
+  try {
+    if (!toPhone || isDummyPhoneNumber(toPhone)) {
+      return { success: false, skipped: true, error: "Staff user phone number is missing or invalid." };
+    }
+    if (!birdApiKey) {
+      return { success: false, error: "BIRD_API_KEY is not configured in edge function secrets." };
+    }
+    if (!birdFromNumber) {
+      return { success: false, error: "BIRD_FROM_NUMBER is not configured in edge function secrets." };
+    }
+    const e164Pattern = /^\+?[1-9]\d{1,14}$/;
+    const normalizedFrom = birdFromNumber.startsWith("+") ? birdFromNumber : `+${birdFromNumber}`;
+    if (!e164Pattern.test(normalizedFrom)) {
+      return { success: false, error: `BIRD_FROM_NUMBER is not in E.164 format: ${birdFromNumber}` };
+    }
+
+    const cleanNumber = toPhone.replace(/\D/g, "");
+    const formattedTo = cleanNumber.startsWith("1") ? `+${cleanNumber}` : `+1${cleanNumber}`;
+
+    const res = await fetch("https://us1.platform.bird.com/v1/whatsapp/messages", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${birdApiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: normalizedFrom,
+        to: formattedTo,
+        template: {
+          slug: "userconf",
+          language: "en",
+          components: [
+            {
+              type: "body",
+              parameters: [
+                { type: "text", name: "user_firstname", text: templateData.userFirstname },
+                { type: "text", name: "type", text: templateData.type },
+                { type: "text", name: "customer_name", text: templateData.customerName },
+                { type: "text", name: "date", text: templateData.date },
+                { type: "text", name: "time", text: templateData.time },
               ],
             },
           ],
@@ -637,7 +835,7 @@ Deno.serve(async (req: Request) => {
 
     const { data: officeProfiles } = await supabase
       .from("profiles")
-      .select("id, full_name, email, phone, role, status")
+      .select("id, full_name, email, phone, role, status, notify_day_of_whatsapp, notify_20min_before")
       .eq("status", "active");
 
     let assignedProfile: ProfileRow | null = null;
@@ -800,10 +998,75 @@ Deno.serve(async (req: Request) => {
       return { sent: true, birdMessageId: waRes.birdMessageId || null };
     };
 
-    const [clientSettled, officeSettled, whatsappSettled] = await Promise.allSettled([
+    const staffWhatsappTask = async (): Promise<{
+      sent: boolean;
+      error?: string;
+      birdMessageId?: string | null;
+    }> => {
+      if (event === "cancelled") {
+        return { sent: false };
+      }
+      if (!birdApiKey) {
+        return { sent: false };
+      }
+
+      const resolvedStaff = await resolveStaffUser(appt.assigned_to, assignedProfile);
+      const whatsappEnabled =
+        appt.send_whatsapp !== false ||
+        resolvedStaff.notify_day_of_whatsapp ||
+        resolvedStaff.notify_20min_before;
+
+      if (!whatsappEnabled || !resolvedStaff.phone || isDummyPhoneNumber(resolvedStaff.phone)) {
+        return { sent: false };
+      }
+
+      const userConfData = buildUserConfTemplate(appt, serviceName, resolvedStaff.full_name);
+      const waRes = await sendBirdUserConf(resolvedStaff.phone, userConfData);
+      if (!waRes.success) {
+        return { sent: false, error: waRes.error };
+      }
+
+      const actionLabel = event === "rescheduled" ? "reschedule" : "confirmation";
+      const originalMessage = `WhatsApp staff ${actionLabel} (userconf) to ${resolvedStaff.full_name || userConfData.userFirstname} for ${userConfData.customerName} on ${userConfData.date} at ${userConfData.time}`;
+
+      await supabase.from("reminder_attempts").insert({
+        appointment_id: appt.id,
+        channel: "sms",
+        recipient_address: resolvedStaff.phone,
+        bird_message_id: waRes.birdMessageId || null,
+        delivery_status: "pending",
+        template_slug: "userconf",
+        template_params: {
+          user_firstname: userConfData.userFirstname,
+          type: userConfData.type,
+          customer_name: userConfData.customerName,
+          date: userConfData.date,
+          time: userConfData.time,
+        },
+        original_message: originalMessage,
+        is_retry: false,
+        parent_attempt_id: null,
+      });
+
+      await insertSentEmail({
+        customer_id: null,
+        appointment_id: appt.id,
+        channel: "whatsapp",
+        recipient_email: resolvedStaff.email || "",
+        recipient_phone: resolvedStaff.phone,
+        recipient_name: resolvedStaff.full_name || userConfData.userFirstname,
+        subject: `WhatsApp Staff ${event === "rescheduled" ? "Reschedule" : "Confirmation"} (userconf) – ${userConfData.customerName}`,
+        body: originalMessage,
+      });
+
+      return { sent: true, birdMessageId: waRes.birdMessageId || null };
+    };
+
+    const [clientSettled, officeSettled, whatsappSettled, staffWhatsappSettled] = await Promise.allSettled([
       clientEmailTask(),
       officeAlertTask(),
       whatsappTask(),
+      staffWhatsappTask(),
     ]);
 
     const clientEmailSent =
@@ -835,19 +1098,31 @@ Deno.serve(async (req: Request) => {
     const birdMessageId =
       whatsappSettled.status === "fulfilled" ? whatsappSettled.value.birdMessageId || null : null;
 
+    const staffWhatsappSent =
+      staffWhatsappSettled.status === "fulfilled" ? staffWhatsappSettled.value.sent : false;
+    const staffWhatsappError =
+      staffWhatsappSettled.status === "fulfilled"
+        ? staffWhatsappSettled.value.error
+        : staffWhatsappSettled.reason instanceof Error
+          ? staffWhatsappSettled.reason.message
+          : "Staff WhatsApp notification failed.";
+
     const emailSent = clientEmailSent || officeAlertSent;
 
     return new Response(
       JSON.stringify({
-        status: emailSent || whatsappSent ? "sent" : "failed",
+        status: emailSent || whatsappSent || staffWhatsappSent ? "sent" : "failed",
         emailSent,
         whatsappSent,
+        staffWhatsappSent,
         client_email_sent: clientEmailSent,
         office_alert_sent: officeAlertSent,
         whatsapp_sent: whatsappSent,
+        staff_whatsapp_sent: staffWhatsappSent,
         client_email_error: clientEmailError,
         office_alert_error: officeAlertError,
         whatsapp_error: whatsappError,
+        staff_whatsapp_error: staffWhatsappError,
         bird_message_id: birdMessageId,
       }),
       { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },

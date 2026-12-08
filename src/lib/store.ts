@@ -1631,8 +1631,11 @@ export async function retryFailedMessage(attemptId: string): Promise<{ success: 
   }
 
   const isPersonal = Boolean(appt.is_personal);
-  const recipientType = isPersonal ? 'coworker' : 'client';
-  const recipientAddress = isPersonal ? (profile.phone || '') : attempt.recipient_address;
+  const isStaffUserConf = attempt.template_slug === 'userconf';
+  const recipientType = (isPersonal || isStaffUserConf) ? 'coworker' : 'client';
+  const recipientAddress = (isPersonal || isStaffUserConf)
+    ? (profile.phone || attempt.recipient_address || '')
+    : attempt.recipient_address;
 
   if (isPersonal && (!recipientAddress || isDummyPhoneNumber(recipientAddress))) {
     return { success: false, error: 'Creator profile does not have a valid phone number on file.' };
@@ -1676,7 +1679,7 @@ export async function retryFailedMessage(attemptId: string): Promise<{ success: 
   const result = await response.json();
 
   if (result.status === 'sent') {
-    if (!isPersonal && !result.sent_email_logged) {
+    if (!isPersonal && !isStaffUserConf && !result.sent_email_logged) {
       await logCalendarSentEmail({
         customer_id: appt.customer_id ?? null,
         appointment_id: appt.id,

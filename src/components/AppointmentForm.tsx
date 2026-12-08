@@ -736,6 +736,53 @@ export function AppointmentForm({
             // SMS failure must not block the save — fail silently
           }
         }
+
+        // Send userconf WhatsApp confirmation to assigned staff user (non-blocking)
+        const staffWhatsappEnabled = Boolean(
+          sendWhatsapp ||
+          assignedProfile?.notify_day_of_whatsapp ||
+          assignedProfile?.notify_20min_before
+        );
+        if (!appointment && staffWhatsappEnabled) {
+          try {
+            const { data: staffSmsRes } = await supabase.functions.invoke('send-reminder', {
+              method: 'POST',
+              body: JSON.stringify({
+                manual: true,
+                channel: 'sms',
+                recipient_type: 'coworker',
+                best_effort: true,
+                recipient_address: assignedProfile?.phone || '',
+                appointment: emailApptPayload,
+                profile: assignedProfile
+                  ? {
+                      id: assignedProfile.id,
+                      full_name: assignedProfile.full_name,
+                      email: assignedProfile.email,
+                      phone: assignedProfile.phone,
+                      notify_day_of_whatsapp: assignedProfile.notify_day_of_whatsapp,
+                      notify_20min_before: assignedProfile.notify_20min_before,
+                    }
+                  : null,
+              }),
+            });
+            if (staffSmsRes?.status === 'sent' && !staffSmsRes?.sent_email_logged) {
+              await logCalendarSentEmail({
+                customer_id: null,
+                appointment_id: savedAppt.id,
+                channel: 'whatsapp',
+                recipient_email: assignedProfile?.email || '',
+                recipient_phone: staffSmsRes?.recipient || assignedProfile?.phone || '',
+                recipient_name: assignedProfile?.full_name || 'Staff',
+                subject: `WhatsApp Staff Confirmation (userconf) – ${savedAppt.client_name}`,
+                body: `WhatsApp userconf sent to ${assignedProfile?.full_name || 'Staff'} for ${savedAppt.client_name} on ${formatDateMMDDYYYY(savedAppt.appointment_date)} at ${formatTime12(savedAppt.start_time)}.`,
+                status: 'sent',
+              });
+            }
+          } catch {
+            // Staff WhatsApp failure must never block appointment save or customer notification
+          }
+        }
       }
 
       onSaved();

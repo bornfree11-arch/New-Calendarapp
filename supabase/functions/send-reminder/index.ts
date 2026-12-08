@@ -61,11 +61,29 @@ interface AppointmentRow {
 }
 
 interface ProfileRow {
+  id?: string;
   full_name: string;
   email: string;
   phone: string | null;
   notify_day_of_whatsapp?: boolean | null;
   notify_20min_before?: boolean | null;
+}
+
+interface ResolvedStaffUser {
+  id: string | null;
+  full_name: string;
+  email: string;
+  phone: string | null;
+  notify_day_of_whatsapp: boolean;
+  notify_20min_before: boolean;
+}
+
+interface UserConfTemplateData {
+  userFirstname: string;
+  type: string;
+  customerName: string;
+  date: string;
+  time: string;
 }
 
 function formatTime(timeStr: string): string {
@@ -221,6 +239,125 @@ interface ClientSmsTemplateData {
   appointmentTime: string;
 }
 
+function sanitizeTemplateParam(value: string): string {
+  return (value || "").replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
+}
+
+function buildUserConfTemplate(
+  appt: AppointmentRow,
+  staffFullName?: string | null,
+): UserConfTemplateData {
+  const cleanedStaff = sanitizeTemplateParam(staffFullName || "");
+  const userFirstname = cleanedStaff ? cleanedStaff.split(/\s+/)[0] || "Team" : "Team";
+
+  const formatLabel = appt.meeting_type === "phone"
+    ? "Phone"
+    : appt.meeting_type === "in_person"
+      ? "In-Person"
+      : "";
+  const categoryLabel = sanitizeTemplateParam(appt.title || appt.appointment_type || "");
+  const type = categoryLabel && formatLabel
+    ? `${categoryLabel} (${formatLabel})`
+    : categoryLabel || formatLabel || "Scheduled";
+
+  const customerName = sanitizeTemplateParam(appt.client_name || "") || "Client";
+  const date = formatDateMMDDYYYY(appt.appointment_date);
+  const time = formatTime(appt.start_time);
+
+  return {
+    userFirstname,
+    type,
+    customerName,
+    date,
+    time,
+  };
+}
+
+async function resolveStaffUser(
+  targetUserId: string | null | undefined,
+  fallbackProfile?: Partial<ProfileRow> | null,
+): Promise<ResolvedStaffUser> {
+  let profileRec: Partial<ProfileRow> | null = fallbackProfile ? { ...fallbackProfile } : null;
+
+  if (targetUserId) {
+    try {
+      const { data } = await supabase
+        .from("profiles")
+        .select("id, full_name, email, phone, notify_day_of_whatsapp, notify_20min_before")
+        .eq("id", targetUserId)
+        .maybeSingle<ProfileRow>();
+      if (data) {
+        profileRec = data;
+      }
+    } catch {
+      // Ignore profile lookup errors
+    }
+  }
+
+  let appUserRec: Record<string, unknown> | null = null;
+  if (targetUserId) {
+    try {
+      const { data } = await supabase
+        .from("app_users")
+        .select("*")
+        .eq("id", targetUserId)
+        .maybeSingle<Record<string, unknown>>();
+      if (data) {
+        appUserRec = data;
+      }
+    } catch {
+      // Shared table app_users may not exist in all environments
+    }
+  }
+
+  const lookupEmail = (profileRec?.email || fallbackProfile?.email || "").trim().toLowerCase();
+  if (!appUserRec && lookupEmail) {
+    try {
+      const { data } = await supabase
+        .from("app_users")
+        .select("*")
+        .ilike("email", lookupEmail)
+        .maybeSingle<Record<string, unknown>>();
+      if (data) {
+        appUserRec = data;
+      }
+    } catch {
+      // Ignore app_users email fallback lookup errors
+    }
+  }
+
+  const appUserPhone = typeof appUserRec?.phone === "string" ? appUserRec.phone.trim() : "";
+  const profilePhone = typeof profileRec?.phone === "string" ? profileRec.phone.trim() : "";
+  const fallbackPhone = typeof fallbackProfile?.phone === "string" ? fallbackProfile.phone.trim() : "";
+
+  const resolvedPhone =
+    (profilePhone && !isDummyPhoneNumber(profilePhone) ? profilePhone : null) ||
+    (appUserPhone && !isDummyPhoneNumber(appUserPhone) ? appUserPhone : null) ||
+    (fallbackPhone && !isDummyPhoneNumber(fallbackPhone) ? fallbackPhone : null);
+
+  const appUserName =
+    (typeof appUserRec?.full_name === "string" && appUserRec.full_name.trim()) ||
+    (typeof appUserRec?.name === "string" && appUserRec.name.trim()) ||
+    "";
+
+  const fullName = (profileRec?.full_name || appUserName || fallbackProfile?.full_name || "").trim();
+  const email = (
+    profileRec?.email ||
+    (typeof appUserRec?.email === "string" ? appUserRec.email : "") ||
+    fallbackProfile?.email ||
+    ""
+  ).trim();
+
+  return {
+    id: targetUserId || profileRec?.id || null,
+    full_name: fullName,
+    email,
+    phone: resolvedPhone,
+    notify_day_of_whatsapp: Boolean(profileRec?.notify_day_of_whatsapp ?? appUserRec?.notify_day_of_whatsapp),
+    notify_20min_before: Boolean(profileRec?.notify_20min_before ?? appUserRec?.notify_20min_before),
+  };
+}
+
 async function sendBirdSMS(toPhone: string, templateData: ClientSmsTemplateData, birdApiKey: string) {
   try {
     if (!birdFromNumber) {
@@ -269,6 +406,73 @@ async function sendBirdSMS(toPhone: string, templateData: ClientSmsTemplateData,
       return { success: false, error: `Bird API error (${res.status}): ${errText}` };
     }
     // Bird returns 202 with a JSON body containing the message ID
+    let birdMessageId: string | null = null;
+    try {
+      const resJson = await res.json();
+      birdMessageId = resJson?.id || null;
+    } catch {
+      // Response was not JSON — proceed without message ID
+    }
+    return { success: true, birdMessageId };
+  } catch (err: unknown) {
+    return { success: false, error: err instanceof Error ? err.message : "Unknown Bird API error." };
+  }
+}
+
+async function sendBirdUserConf(
+  toPhone: string,
+  templateData: UserConfTemplateData,
+  birdApiKey: string,
+): Promise<{ success: boolean; birdMessageId?: string | null; skipped?: boolean; error?: string }> {
+  try {
+    if (!toPhone || isDummyPhoneNumber(toPhone)) {
+      return { success: false, skipped: true, error: "Staff user phone number is missing or invalid." };
+    }
+    if (!birdFromNumber) {
+      return { success: false, error: "BIRD_FROM_NUMBER is not configured in edge function secrets." };
+    }
+    const e164Pattern = /^\+?[1-9]\d{1,14}$/;
+    const normalizedFrom = birdFromNumber.startsWith("+") ? birdFromNumber : `+${birdFromNumber}`;
+    if (!e164Pattern.test(normalizedFrom)) {
+      return { success: false, error: `BIRD_FROM_NUMBER is not in E.164 format: ${birdFromNumber}` };
+    }
+
+    const cleanNumber = toPhone.replace(/\D/g, "");
+    const formattedTo = cleanNumber.startsWith("1") ? `+${cleanNumber}` : `+1${cleanNumber}`;
+
+    const res = await fetch("https://us1.platform.bird.com/v1/whatsapp/messages", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${birdApiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: normalizedFrom,
+        to: formattedTo,
+        template: {
+          slug: "userconf",
+          language: "en",
+          components: [
+            {
+              type: "body",
+              parameters: [
+                { type: "text", name: "user_firstname", text: templateData.userFirstname },
+                { type: "text", name: "type", text: templateData.type },
+                { type: "text", name: "customer_name", text: templateData.customerName },
+                { type: "text", name: "date", text: templateData.date },
+                { type: "text", name: "time", text: templateData.time },
+              ],
+            },
+          ],
+        },
+      }),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      return { success: false, error: `Bird API error (${res.status}): ${errText}` };
+    }
+
     let birdMessageId: string | null = null;
     try {
       const resJson = await res.json();
@@ -863,8 +1067,8 @@ Deno.serve(async (req: Request) => {
   try {
     const body = await req.json().catch(() => null);
 
-    // Manual reminder: send immediately using appointment data provided by the caller
-    if (body?.manual === true && body?.recipient_address) {
+    // Manual reminder / confirmation: send immediately using appointment data provided by the caller
+    if (body?.manual === true && (body?.recipient_address || body?.recipient_type === "coworker")) {
       const appt: AppointmentRow | null = body.appointment ?? null;
       const profile: ProfileRow | null = body.profile ?? null;
 
@@ -875,7 +1079,7 @@ Deno.serve(async (req: Request) => {
         );
       }
 
-      if (!profile) {
+      if (!profile && body.recipient_type !== "coworker") {
         return new Response(
           JSON.stringify({ status: "failed", error: "Missing coworker profile data in request." }),
           { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
@@ -896,27 +1100,122 @@ Deno.serve(async (req: Request) => {
         }
       }
 
-      let effectiveProfile = profile;
-      if (isPersonal && creatorId) {
-        const { data: creatorRow } = await supabase
-          .from("profiles")
-          .select("full_name, email, phone, notify_day_of_whatsapp, notify_20min_before")
-          .eq("id", creatorId)
-          .maybeSingle<ProfileRow>();
-        if (creatorRow) {
-          effectiveProfile = creatorRow;
-        }
-      }
+      const staffLookupId = isPersonal ? creatorId : (appt.assigned_to || creatorId);
+      const resolvedStaff = await resolveStaffUser(staffLookupId, profile);
+      const effectiveProfile: ProfileRow = {
+        id: resolvedStaff.id || undefined,
+        full_name: resolvedStaff.full_name || profile?.full_name || "",
+        email: resolvedStaff.email || profile?.email || "",
+        phone: resolvedStaff.phone || profile?.phone || null,
+        notify_day_of_whatsapp: resolvedStaff.notify_day_of_whatsapp,
+        notify_20min_before: resolvedStaff.notify_20min_before,
+      };
 
       const recipientType: "client" | "coworker" = isPersonal
         ? "coworker"
         : (body.recipient_type === "client" ? "client" : "coworker");
 
-      // SMS channel via Bird API
+      // SMS / WhatsApp channel via Bird API
       if (body.channel === "sms") {
-        const targetSmsAddress = isPersonal ? (effectiveProfile.phone || "") : body.recipient_address;
-        // Guard: skip if the customer has WhatsApp disabled (for non-personal) or the recipient phone is a dummy/placeholder number.
-        if ((!isPersonal && appt.send_whatsapp === false) || !targetSmsAddress || isDummyPhoneNumber(targetSmsAddress)) {
+        if (recipientType === "coworker") {
+          const targetStaffPhone = (
+            resolvedStaff.phone ||
+            (!isPersonal && typeof body.recipient_address === "string" ? body.recipient_address : "") ||
+            ""
+          ).trim();
+
+          if (!targetStaffPhone || isDummyPhoneNumber(targetStaffPhone)) {
+            return new Response(
+              JSON.stringify({ status: "skipped", channel: "sms", softFail: true }),
+              { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+            );
+          }
+          if (!birdApiKey) {
+            const softFail = body?.best_effort === true;
+            return new Response(
+              JSON.stringify({
+                status: softFail ? "skipped" : "failed",
+                channel: "sms",
+                softFail,
+                error: "BIRD_API_KEY is not configured in edge function secrets.",
+              }),
+              { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+            );
+          }
+
+          const userConfData = buildUserConfTemplate(appt, resolvedStaff.full_name);
+          const result = await sendBirdUserConf(targetStaffPhone, userConfData, birdApiKey);
+
+          if (result.success) {
+            const originalMessage = isPersonal
+              ? `Personal WhatsApp reminder (userconf) to ${resolvedStaff.full_name || userConfData.userFirstname} for ${userConfData.customerName} on ${userConfData.date} at ${userConfData.time}`
+              : `WhatsApp staff notification (userconf) to ${resolvedStaff.full_name || userConfData.userFirstname} for ${userConfData.customerName} on ${userConfData.date} at ${userConfData.time}`;
+
+            const { data: attemptRec } = await supabase
+              .from("reminder_attempts")
+              .insert({
+                appointment_id: appt.id,
+                channel: "sms",
+                recipient_address: targetStaffPhone,
+                bird_message_id: result.birdMessageId || null,
+                delivery_status: "pending",
+                template_slug: "userconf",
+                template_params: {
+                  user_firstname: userConfData.userFirstname,
+                  type: userConfData.type,
+                  customer_name: userConfData.customerName,
+                  date: userConfData.date,
+                  time: userConfData.time,
+                },
+                original_message: originalMessage,
+                is_retry: !!body.parent_attempt_id,
+                parent_attempt_id: body.parent_attempt_id || null,
+              })
+              .select("id")
+              .maybeSingle();
+
+            const logged = await insertSentEmail({
+              customer_id: null,
+              appointment_id: appt.id || null,
+              channel: "whatsapp",
+              recipient_email: resolvedStaff.email || "",
+              recipient_phone: targetStaffPhone,
+              recipient_name: resolvedStaff.full_name || userConfData.userFirstname,
+              subject: `WhatsApp Staff Notification (userconf) – ${userConfData.customerName}`,
+              body: originalMessage,
+            });
+
+            return new Response(
+              JSON.stringify({
+                status: "sent",
+                channel: "sms",
+                template: "userconf",
+                recipient: targetStaffPhone,
+                bird_message_id: result.birdMessageId || null,
+                attempt_id: attemptRec?.id || null,
+                sent_email_logged: logged,
+              }),
+              { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+            );
+          } else {
+            const error = result.error || "Unknown SMS error.";
+            const softFail = Boolean(result.skipped) || body?.best_effort === true || isBillingOrRestrictionError(error);
+            return new Response(
+              JSON.stringify({
+                status: softFail ? "skipped" : "failed",
+                channel: "sms",
+                error,
+                softFail,
+              }),
+              { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+            );
+          }
+        }
+
+        // Customer SMS/WhatsApp flow (unchanged)
+        const targetSmsAddress = body.recipient_address;
+        // Guard: skip if the customer has WhatsApp disabled or the recipient phone is a dummy/placeholder number.
+        if (appt.send_whatsapp === false || !targetSmsAddress || isDummyPhoneNumber(targetSmsAddress)) {
           return new Response(
             JSON.stringify({ status: "skipped", channel: "sms", softFail: true }),
             { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
@@ -928,9 +1227,7 @@ Deno.serve(async (req: Request) => {
             { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
           );
         }
-        const smsMessage = isPersonal
-          ? buildScheduledWhatsappTemplate(appt, effectiveProfile, effectiveProfile.full_name)
-          : buildClientSMS(appt, effectiveProfile);
+        const smsMessage = buildClientSMS(appt, effectiveProfile);
         if (!smsMessage.callbackNumber) {
           return new Response(
             JSON.stringify({
@@ -945,9 +1242,7 @@ Deno.serve(async (req: Request) => {
 
         if (result.success) {
           // Create a reminder_attempts record to track Bird delivery status via webhook
-          const originalMessage = isPersonal
-            ? `Personal WhatsApp reminder to ${effectiveProfile.full_name} for ${appt.client_name} on ${formatDate(appt.appointment_date)} at ${formatTime(appt.start_time)}`
-            : `WhatsApp appointment confirmation to ${appt.client_name} for ${formatDate(appt.appointment_date)} at ${formatTime(appt.start_time)}`;
+          const originalMessage = `WhatsApp appointment confirmation to ${appt.client_name} for ${formatDate(appt.appointment_date)} at ${formatTime(appt.start_time)}`;
           const { data: attemptRec } = await supabase
             .from("reminder_attempts")
             .insert({
@@ -972,20 +1267,17 @@ Deno.serve(async (req: Request) => {
             .select("id")
             .maybeSingle();
 
-          let logged = false;
-          if (!isPersonal) {
-            const customerId = await resolveCustomerId(appt);
-            logged = await insertSentEmail({
-              customer_id: customerId,
-              appointment_id: appt.id || null,
-              channel: "whatsapp",
-              recipient_email: appt.client_email || "",
-              recipient_phone: targetSmsAddress,
-              recipient_name: appt.client_name,
-              subject: `WhatsApp Appointment Confirmation – ${smsMessage.companyName || appt.client_name}`,
-              body: originalMessage,
-            });
-          }
+          const customerId = await resolveCustomerId(appt);
+          const logged = await insertSentEmail({
+            customer_id: customerId,
+            appointment_id: appt.id || null,
+            channel: "whatsapp",
+            recipient_email: appt.client_email || "",
+            recipient_phone: targetSmsAddress,
+            recipient_name: appt.client_name,
+            subject: `WhatsApp Appointment Confirmation – ${smsMessage.companyName || appt.client_name}`,
+            body: originalMessage,
+          });
 
           return new Response(
             JSON.stringify({
@@ -1241,37 +1533,47 @@ Deno.serve(async (req: Request) => {
             console.error(`Morning-of customer WhatsApp exception for appointment ${appt.id}:`, waErr);
           }
         } else if (reminder.recipient_type === "coworker") {
-          // Employee Morning-Of WhatsApp (non-blocking; never fails email status)
+          // Employee Morning-Of WhatsApp via userconf (non-blocking; never fails email status)
           try {
-            if (profile.notify_day_of_whatsapp === true && profile.phone && !isDummyPhoneNumber(profile.phone)) {
+            const resolvedStaff = await resolveStaffUser(targetProfileId, profile);
+            if (resolvedStaff.notify_day_of_whatsapp === true && resolvedStaff.phone && !isDummyPhoneNumber(resolvedStaff.phone)) {
               if (!birdApiKey) {
                 console.error(`Skipping morning-of employee WhatsApp for appointment ${appt.id}: BIRD_API_KEY is not configured.`);
               } else {
-                const empWaData = buildScheduledWhatsappTemplate(appt, profile, profile.full_name);
-                const waResult = await sendBirdSMS(profile.phone, empWaData, birdApiKey);
+                const userConfData = buildUserConfTemplate(appt, resolvedStaff.full_name);
+                const waResult = await sendBirdUserConf(resolvedStaff.phone, userConfData, birdApiKey);
                 if (waResult.success) {
-                  const originalMessage = `Morning-of employee WhatsApp reminder to ${profile.full_name} for ${appt.client_name} on ${empWaData.appointmentDate} at ${empWaData.appointmentTime}`;
+                  const originalMessage = `Morning-of employee WhatsApp reminder (userconf) to ${resolvedStaff.full_name || userConfData.userFirstname} for ${userConfData.customerName} on ${userConfData.date} at ${userConfData.time}`;
                   await supabase.from("reminder_attempts").insert({
                     reminder_id: reminder.id,
                     appointment_id: appt.id,
                     channel: "sms",
-                    recipient_address: profile.phone,
+                    recipient_address: resolvedStaff.phone,
                     bird_message_id: waResult.birdMessageId || null,
                     delivery_status: "pending",
-                    template_slug: "appointment_confirmation",
+                    template_slug: "userconf",
                     template_params: {
-                      company_name: empWaData.companyName,
-                      first_name: empWaData.firstName,
-                      appointment_date: empWaData.appointmentDate,
-                      appointment_time: empWaData.appointmentTime,
-                      company_address: empWaData.companyAddress,
-                      callback_number: empWaData.callbackNumber,
+                      user_firstname: userConfData.userFirstname,
+                      type: userConfData.type,
+                      customer_name: userConfData.customerName,
+                      date: userConfData.date,
+                      time: userConfData.time,
                     },
                     original_message: originalMessage,
                     is_retry: false,
                     parent_attempt_id: null,
                   });
-                } else {
+                  await insertSentEmail({
+                    customer_id: null,
+                    appointment_id: appt.id,
+                    channel: "whatsapp",
+                    recipient_email: resolvedStaff.email || "",
+                    recipient_phone: resolvedStaff.phone,
+                    recipient_name: resolvedStaff.full_name || userConfData.userFirstname,
+                    subject: `WhatsApp Staff Reminder (userconf) – ${userConfData.customerName}`,
+                    body: originalMessage,
+                  });
+                } else if (!waResult.skipped) {
                   console.error(`Morning-of employee WhatsApp failed for appointment ${appt.id}:`, waResult.error);
                 }
               }
@@ -1354,16 +1656,12 @@ Deno.serve(async (req: Request) => {
           }
 
           const targetProfileId = appt.is_personal ? (appt.created_by || appt.assigned_to) : appt.assigned_to;
-          const { data: empProfile } = await supabase
-            .from("profiles")
-            .select("full_name, email, phone, notify_day_of_whatsapp, notify_20min_before")
-            .eq("id", targetProfileId)
-            .maybeSingle<ProfileRow>();
+          const resolvedStaff = await resolveStaffUser(targetProfileId, null);
 
-          if (!empProfile || empProfile.notify_20min_before !== true) {
+          if (resolvedStaff.notify_20min_before !== true) {
             continue;
           }
-          if (!empProfile.phone || isDummyPhoneNumber(empProfile.phone)) {
+          if (!resolvedStaff.phone || isDummyPhoneNumber(resolvedStaff.phone)) {
             continue;
           }
           if (!birdApiKey) {
@@ -1388,29 +1686,38 @@ Deno.serve(async (req: Request) => {
             continue;
           }
 
-          const empWaData = buildScheduledWhatsappTemplate(appt, empProfile, empProfile.full_name);
-          const waResult = await sendBirdSMS(empProfile.phone, empWaData, birdApiKey);
+          const userConfData = buildUserConfTemplate(appt, resolvedStaff.full_name);
+          const waResult = await sendBirdUserConf(resolvedStaff.phone, userConfData, birdApiKey);
 
           if (waResult.success) {
-            const originalMessage = `20-min pre-appointment WhatsApp alert to ${empProfile.full_name} for ${appt.client_name} on ${empWaData.appointmentDate} at ${empWaData.appointmentTime}`;
+            const originalMessage = `20-min pre-appointment WhatsApp alert (userconf) to ${resolvedStaff.full_name || userConfData.userFirstname} for ${userConfData.customerName} on ${userConfData.date} at ${userConfData.time}`;
             await supabase.from("reminder_attempts").insert({
               appointment_id: appt.id,
               channel: "sms",
-              recipient_address: empProfile.phone,
+              recipient_address: resolvedStaff.phone,
               bird_message_id: waResult.birdMessageId || null,
               delivery_status: "pending",
-              template_slug: "appointment_confirmation",
+              template_slug: "userconf",
               template_params: {
-                company_name: empWaData.companyName,
-                first_name: empWaData.firstName,
-                appointment_date: empWaData.appointmentDate,
-                appointment_time: empWaData.appointmentTime,
-                company_address: empWaData.companyAddress,
-                callback_number: empWaData.callbackNumber,
+                user_firstname: userConfData.userFirstname,
+                type: userConfData.type,
+                customer_name: userConfData.customerName,
+                date: userConfData.date,
+                time: userConfData.time,
               },
               original_message: originalMessage,
               is_retry: false,
               parent_attempt_id: null,
+            });
+            await insertSentEmail({
+              customer_id: null,
+              appointment_id: appt.id,
+              channel: "whatsapp",
+              recipient_email: resolvedStaff.email || "",
+              recipient_phone: resolvedStaff.phone,
+              recipient_name: resolvedStaff.full_name || userConfData.userFirstname,
+              subject: `WhatsApp Staff 20-Min Reminder (userconf) – ${userConfData.customerName}`,
+              body: originalMessage,
             });
             preApptResults.push({ appointment_id: appt.id, status: "sent" });
           } else {
