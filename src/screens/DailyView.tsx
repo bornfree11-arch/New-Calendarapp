@@ -14,6 +14,16 @@ import {
 } from '@/lib/dateUtils';
 import { SpiralSpine } from '@/components/PlannerBinder';
 import { CATEGORY_COLORS, STATUS_COLORS } from '@/components/TaskDetailsModal';
+import { syncBirthdayTasksForDate, resolveDefaultAdminUserId } from '@/utils/birthdayTaskSync';
+import {
+  BirthdayLanguage,
+  ParsedBirthdayTask,
+  hasValidBirthdayEmail,
+  hasValidBirthdayPhone,
+  isBirthdayTask,
+  parseBirthdayTask,
+  resolveBirthdayTaskContextsBatch,
+} from '@/utils/birthdayMessageHelper';
 import {
   ChevronLeft,
   ChevronRight,
@@ -25,7 +35,15 @@ import {
   Repeat,
   MapPin,
   Phone,
+  MessageCircle,
+  Mail,
 } from 'lucide-react';
+
+export interface BirthdayPreviewLaunchOptions {
+  focusBirthdayPreview?: boolean;
+  birthdayLanguage?: BirthdayLanguage;
+  birthdayChannel?: 'whatsapp' | 'email';
+}
 
 interface DailyViewProps {
   date: Date;
@@ -35,7 +53,7 @@ interface DailyViewProps {
   onToday: () => void;
   onSlotClick: (date: Date, startTime: string) => void;
   onAppointmentClick: (appointment: Appointment) => void;
-  onTaskClick: (taskId: string) => void;
+  onTaskClick: (taskId: string, options?: BirthdayPreviewLaunchOptions) => void;
   onAddTask: (defaultDate: Date) => void;
   dataVersion: number;
 }
@@ -70,6 +88,7 @@ export function DailyView({
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [dailyTasks, setDailyTasks] = useState<Task[]>([]);
   const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [profilesLoaded, setProfilesLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -79,6 +98,7 @@ export function DailyView({
     try {
       const p = await getProfiles();
       setProfiles(p);
+      setProfilesLoaded(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load users.');
     }
@@ -114,10 +134,64 @@ export function DailyView({
   const realTodayISO = formatDateISO(new Date());
   const tomorrowOfSelectedISO = formatDateISO(addDays(date, 1));
 
+  const defaultAdminUserId = useMemo(
+    () => (profilesLoaded ? resolveDefaultAdminUserId(currentUser, profiles) : ''),
+    [profilesLoaded, currentUser, profiles],
+  );
+
+  useEffect(() => {
+    if (!currentUser?.id || !profilesLoaded || !defaultAdminUserId) return;
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const insertedCount = await syncBirthdayTasksForDate(selectedISO, defaultAdminUserId);
+        if (!cancelled && insertedCount > 0) {
+          const freshTasks = await getTasks();
+          if (!cancelled) {
+            setDailyTasks(freshTasks);
+          }
+        }
+      } catch {
+        // Best-effort background sync — never disrupt DailyView
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedISO, currentUser?.id, profilesLoaded, defaultAdminUserId]);
+
+  const [birthdayContextMap, setBirthdayContextMap] = useState<Map<string, ParsedBirthdayTask>>(new Map());
+
   const incompleteTasks = useMemo(
     () => dailyTasks.filter(t => INCOMPLETE_STATUSES.includes(t.status) && t.due_date !== null),
     [dailyTasks]
   );
+
+  useEffect(() => {
+    const birthdayTasks = incompleteTasks.filter((t) => isBirthdayTask(t));
+    if (birthdayTasks.length === 0) {
+      setBirthdayContextMap(new Map());
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const resolved = await resolveBirthdayTaskContextsBatch(birthdayTasks);
+        if (!cancelled) {
+          setBirthdayContextMap(resolved);
+        }
+      } catch {
+        // Fallback to synchronous parsing in TaskPanelItem
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [incompleteTasks]);
 
   const sortByDueDate = (a: Task, b: Task) =>
     (a.due_date || '') < (b.due_date || '') ? -1 : (a.due_date || '') > (b.due_date || '') ? 1 : 0;
@@ -383,7 +457,12 @@ export function DailyView({
                     <h4 className="text-xs font-semibold text-slate-600 mb-1.5 uppercase tracking-wide">Today</h4>
                     <div className="space-y-2">
                       {todayTasks.map(task => (
-                        <TaskPanelItem key={task.id} task={task} onTaskClick={onTaskClick} />
+                        <TaskPanelItem
+                          key={task.id}
+                          task={task}
+                          resolvedBirthdayContext={birthdayContextMap.get(task.id)}
+                          onTaskClick={onTaskClick}
+                        />
                       ))}
                     </div>
                   </div>
@@ -394,7 +473,13 @@ export function DailyView({
                     <h4 className="text-xs font-semibold text-red-600 mb-1.5 uppercase tracking-wide">Past Due</h4>
                     <div className="space-y-2">
                       {pastDueTasks.map(task => (
-                        <TaskPanelItem key={task.id} task={task} overdue onTaskClick={onTaskClick} />
+                        <TaskPanelItem
+                          key={task.id}
+                          task={task}
+                          overdue
+                          resolvedBirthdayContext={birthdayContextMap.get(task.id)}
+                          onTaskClick={onTaskClick}
+                        />
                       ))}
                     </div>
                   </div>
@@ -405,7 +490,12 @@ export function DailyView({
                     <h4 className="text-xs font-semibold text-slate-600 mb-1.5 uppercase tracking-wide">Tomorrow</h4>
                     <div className="space-y-2">
                       {tomorrowTasks.map(task => (
-                        <TaskPanelItem key={task.id} task={task} onTaskClick={onTaskClick} />
+                        <TaskPanelItem
+                          key={task.id}
+                          task={task}
+                          resolvedBirthdayContext={birthdayContextMap.get(task.id)}
+                          onTaskClick={onTaskClick}
+                        />
                       ))}
                     </div>
                   </div>
@@ -426,43 +516,171 @@ export function DailyView({
 interface TaskPanelItemProps {
   task: Task;
   overdue?: boolean;
-  onTaskClick: (taskId: string) => void;
+  resolvedBirthdayContext?: ParsedBirthdayTask;
+  onTaskClick: (taskId: string, options?: BirthdayPreviewLaunchOptions) => void;
 }
 
-function TaskPanelItem({ task, overdue, onTaskClick }: TaskPanelItemProps) {
+function TaskPanelItem({ task, overdue, resolvedBirthdayContext, onTaskClick }: TaskPanelItemProps) {
   const titleColor = overdue ? 'text-red-600' : 'text-slate-800';
   const dateColor = overdue ? 'text-red-500 font-medium' : 'text-slate-400';
   const dueDateLabel = task.due_date ? formatDateMMDDYYYY(task.due_date) : '';
+  const birthdayTask = isBirthdayTask(task);
+
+  const parsedBirthday = useMemo(
+    () => (birthdayTask ? (resolvedBirthdayContext || parseBirthdayTask(task)) : null),
+    [birthdayTask, resolvedBirthdayContext, task],
+  );
+
+  const [language, setLanguage] = useState<BirthdayLanguage>(parsedBirthday?.language || 'es');
+  const [langManuallyToggled, setLangManuallyToggled] = useState(false);
+
+  useEffect(() => {
+    if (!langManuallyToggled && parsedBirthday) {
+      setLanguage(parsedBirthday.language);
+    }
+  }, [parsedBirthday, langManuallyToggled]);
+
+  if (!birthdayTask || !parsedBirthday) {
+    return (
+      <button
+        onClick={() => onTaskClick(task.id)}
+        className="w-full bg-white rounded-lg border border-slate-200 hover:border-teal-300 hover:shadow-sm transition p-2 text-left flex items-center gap-2"
+      >
+        <div className={`w-2 h-2 rounded-full shrink-0 ${
+          task.status === 'In Progress' ? 'bg-blue-500' :
+          task.status === 'On Hold' ? 'bg-amber-500' :
+          'bg-slate-300'
+        }`} />
+        <div className="flex-1 min-w-0">
+          <span className={`text-xs font-medium block truncate ${titleColor}`}>
+            {task.title}
+          </span>
+          <div className="flex items-center gap-1 mt-0.5 flex-wrap">
+            <span className={`text-[10px] px-1 py-0.5 rounded ${CATEGORY_COLORS[task.action_category]}`}>
+              {task.action_category}
+            </span>
+            <span className={`text-[10px] px-1 py-0.5 rounded ${STATUS_COLORS[task.status]}`}>
+              {task.status}
+            </span>
+            {dueDateLabel && (
+              <span className={`text-[10px] ${dateColor}`}>
+                {dueDateLabel}
+              </span>
+            )}
+          </div>
+        </div>
+      </button>
+    );
+  }
+
+  const canWhatsApp = hasValidBirthdayPhone(parsedBirthday.phone);
+  const canEmail = hasValidBirthdayEmail(parsedBirthday.email);
+
+  function handlePreviewWhatsApp(e: React.MouseEvent) {
+    e.stopPropagation();
+    if (!parsedBirthday || !canWhatsApp) return;
+    onTaskClick(task.id, {
+      focusBirthdayPreview: true,
+      birthdayLanguage: language,
+      birthdayChannel: 'whatsapp',
+    });
+  }
+
+  function handlePreviewEmail(e: React.MouseEvent) {
+    e.stopPropagation();
+    if (!parsedBirthday || !canEmail) return;
+    onTaskClick(task.id, {
+      focusBirthdayPreview: true,
+      birthdayLanguage: language,
+      birthdayChannel: 'email',
+    });
+  }
+
+  const whatsappTooltip = canWhatsApp
+    ? `Preview & send WhatsApp (${language.toUpperCase()}) to ${parsedBirthday.phone}`
+    : 'No valid phone number on file';
+
+  const emailTooltip = canEmail
+    ? `Preview & send Email (${language.toUpperCase()}) to ${parsedBirthday.email}`
+    : 'No email address on file';
 
   return (
-    <button
-      onClick={() => onTaskClick(task.id)}
-      className="w-full bg-white rounded-lg border border-slate-200 hover:border-teal-300 hover:shadow-sm transition p-2 text-left flex items-center gap-2"
-    >
-      <div className={`w-2 h-2 rounded-full shrink-0 ${
-        task.status === 'In Progress' ? 'bg-blue-500' :
-        task.status === 'On Hold' ? 'bg-amber-500' :
-        'bg-slate-300'
-      }`} />
-      <div className="flex-1 min-w-0">
-        <span className={`text-xs font-medium block truncate ${titleColor}`}>
-          {task.title}
-        </span>
-        <div className="flex items-center gap-1 mt-0.5 flex-wrap">
-          <span className={`text-[10px] px-1 py-0.5 rounded ${CATEGORY_COLORS[task.action_category]}`}>
-            {task.action_category}
+    <div className="w-full bg-white rounded-lg border border-amber-200/90 hover:border-teal-300 hover:shadow-sm transition p-2 text-left">
+      <button
+        type="button"
+        onClick={() => onTaskClick(task.id, { focusBirthdayPreview: true, birthdayLanguage: language })}
+        className="w-full text-left flex items-center gap-2"
+      >
+        <div className={`w-2 h-2 rounded-full shrink-0 ${
+          task.status === 'In Progress' ? 'bg-blue-500' :
+          task.status === 'On Hold' ? 'bg-amber-500' :
+          'bg-amber-400'
+        }`} />
+        <div className="flex-1 min-w-0">
+          <span className={`text-xs font-medium block truncate ${titleColor}`}>
+            {task.title}
           </span>
-          <span className={`text-[10px] px-1 py-0.5 rounded ${STATUS_COLORS[task.status]}`}>
-            {task.status}
-          </span>
-          {dueDateLabel && (
-            <span className={`text-[10px] ${dateColor}`}>
-              {dueDateLabel}
+          <div className="flex items-center gap-1 mt-0.5 flex-wrap">
+            <span className={`text-[10px] px-1 py-0.5 rounded ${CATEGORY_COLORS[task.action_category]}`}>
+              {task.action_category}
             </span>
-          )}
+            <span className={`text-[10px] px-1 py-0.5 rounded ${STATUS_COLORS[task.status]}`}>
+              {task.status}
+            </span>
+            {parsedBirthday.isUsingParentContact && (
+              <span className="text-[10px] px-1 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                Parent Contact
+              </span>
+            )}
+            {dueDateLabel && (
+              <span className={`text-[10px] ${dateColor}`}>
+                {dueDateLabel}
+              </span>
+            )}
+          </div>
+        </div>
+      </button>
+
+      <div className="flex items-center justify-between gap-1.5 mt-2 pt-1.5 border-t border-slate-100">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setLangManuallyToggled(true);
+            setLanguage((prev) => (prev === 'es' ? 'en' : 'es'));
+          }}
+          title={`Greeting language: ${language.toUpperCase()} (click to switch ES/EN)`}
+          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold border border-slate-200 bg-slate-50 hover:bg-slate-100 transition"
+        >
+          <span className={language === 'es' ? 'text-teal-700 underline decoration-teal-500' : 'text-slate-400'}>ES</span>
+          <span className="text-slate-300">/</span>
+          <span className={language === 'en' ? 'text-teal-700 underline decoration-teal-500' : 'text-slate-400'}>EN</span>
+        </button>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={handlePreviewWhatsApp}
+            disabled={!canWhatsApp}
+            title={whatsappTooltip}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <MessageCircle className="w-3 h-3" />
+            <span>WhatsApp</span>
+          </button>
+          <button
+            type="button"
+            onClick={handlePreviewEmail}
+            disabled={!canEmail}
+            title={emailTooltip}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-teal-50 text-teal-700 border border-teal-200 hover:bg-teal-100 transition disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <Mail className="w-3 h-3" />
+            <span>Email</span>
+          </button>
         </div>
       </div>
-    </button>
+    </div>
   );
 }
 

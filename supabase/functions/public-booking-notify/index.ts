@@ -156,14 +156,44 @@ function getCompanyLogoUrl(companyName: string | undefined): string {
   return `${supabaseUrl}/storage/v1/object/public/email-assets/default-logo.png`;
 }
 
+function getNormalizedMeetingKind(appt: AppointmentRow): "phone" | "video" | "in_person" {
+  const raw = String(appt.meeting_type || "in_person").trim().toLowerCase();
+  if (raw === "phone" || raw === "by_phone" || raw === "phone_call") return "phone";
+  if (raw === "video" || raw === "video_call" || raw === "virtual") return "video";
+  return "in_person";
+}
+
 function formatCompanyAddress(snapshot: AppointmentRow["company_snapshot"]): string {
   if (!snapshot) return DEFAULT_OFFICE_ADDRESS;
-  const parts = [
-    snapshot.address_line1,
-    snapshot.address_line2,
-    [snapshot.city, snapshot.state, snapshot.zip_code].filter(Boolean).join(" "),
-  ].filter(Boolean);
-  return parts.length > 0 ? parts.join(", ") : DEFAULT_OFFICE_ADDRESS;
+  const line1 = [snapshot.address_line1, snapshot.address_line2].filter(Boolean).join(", ").trim();
+  const stateZip = [snapshot.state, snapshot.zip_code].filter(Boolean).join(" ").trim();
+  const cityStateZip = [snapshot.city, stateZip].filter(Boolean).join(", ").trim();
+  const full = [line1, cityStateZip].filter(Boolean).join(", ").trim();
+  return full || DEFAULT_OFFICE_ADDRESS;
+}
+
+function formatMeetingTypeLabel(appt: AppointmentRow, language = "en"): string {
+  const isEs = (language || "en").trim().toLowerCase().startsWith("es");
+  const kind = getNormalizedMeetingKind(appt);
+  if (kind === "phone") return isEs ? "Por teléfono" : "By Phone";
+  if (kind === "video") return isEs ? "Videollamada" : "Video Call";
+  return isEs ? "En persona" : "In-Person";
+}
+
+function formatAppointmentLocation(appt: AppointmentRow, language = "en"): string {
+  const isEs = (language || "en").trim().toLowerCase().startsWith("es");
+  const kind = getNormalizedMeetingKind(appt);
+  if (kind === "phone") return isEs ? "Por teléfono" : "By Phone";
+  if (kind === "video") {
+    const rec = appt as unknown as Record<string, unknown>;
+    const link = [rec.meeting_link, rec.video_link, rec.virtual_link]
+      .find((v) => typeof v === "string" && v.trim().length > 0);
+    if (typeof link === "string" && link.trim()) {
+      return `Video Call (${link.trim()})`;
+    }
+    return isEs ? "Videollamada" : "Video Call";
+  }
+  return formatCompanyAddress(appt.company_snapshot);
 }
 
 function isDummyPhoneNumber(phone: string): boolean {
@@ -246,11 +276,7 @@ function buildUserConfTemplate(
   const cleanedStaff = sanitizeTemplateParam(staffFullName || "");
   const userFirstname = cleanedStaff ? cleanedStaff.split(/\s+/)[0] || "Team" : "Team";
 
-  const formatLabel = appt.meeting_type === "phone"
-    ? "Phone"
-    : appt.meeting_type === "in_person"
-      ? "In-Person"
-      : "";
+  const formatLabel = formatMeetingTypeLabel(appt);
   const categoryLabel = sanitizeTemplateParam(serviceName || appt.title || appt.appointment_type || "");
   const type = categoryLabel && formatLabel
     ? `${categoryLabel} (${formatLabel})`
@@ -579,8 +605,12 @@ function buildClientEmailContent(params: {
   const companyName = company?.name || "Stress Free Taxes";
   const officeAddress = formatCompanyAddress(company);
   const officePhone = company?.phone || DEFAULT_OFFICE_PHONE;
-  const isPhone = appt.meeting_type === "phone";
-  const formatLabel = isPhone ? "Phone Call" : `In-Person (${officeAddress})`;
+  const meetingKind = getNormalizedMeetingKind(appt);
+  const isInPerson = meetingKind === "in_person";
+  const isPhone = meetingKind === "phone";
+  const badgeText = formatMeetingTypeLabel(appt);
+  const locationStr = formatAppointmentLocation(appt);
+  const formatLabel = isInPerson ? `${badgeText} (${locationStr})` : badgeText;
   const dateMMDD = formatDateMMDDYYYY(appt.appointment_date);
   const dateLong = formatDateLong(appt.appointment_date);
   const timeRange = `${formatTime12(appt.start_time)} – ${formatTime12(appt.end_time)}`;
@@ -607,9 +637,8 @@ function buildClientEmailContent(params: {
         ? `Your appointment with <strong style="color:#0f172a;">${escapeHtml(companyName)}</strong> has been cancelled as requested.`
         : `Thank you for booking online with <strong style="color:#0f172a;">${escapeHtml(companyName)}</strong>. Here are your confirmed details:`;
 
-  const badgeBg = event === "cancelled" ? "#fef2f2" : isPhone ? "#f0f9ff" : "#ecfdf5";
-  const badgeColor = event === "cancelled" ? "#b91c1c" : isPhone ? "#0369a1" : "#047857";
-  const badgeText = isPhone ? "Phone Call" : "In-Person Visit";
+  const badgeBg = event === "cancelled" ? "#fef2f2" : isInPerson ? "#ecfdf5" : "#f0f9ff";
+  const badgeColor = event === "cancelled" ? "#b91c1c" : isInPerson ? "#047857" : "#0369a1";
 
   const plainLines = [
     `Hello ${appt.client_name},`,
@@ -622,6 +651,7 @@ function buildClientEmailContent(params: {
     "",
     `Service: ${serviceName}`,
     `Format: ${formatLabel}`,
+    `Location: ${locationStr}`,
     `Date: ${dateMMDD} (${dateLong})`,
     `Time: ${timeRange}`,
     "",
@@ -660,7 +690,7 @@ function buildClientEmailContent(params: {
                         <td style="padding:14px 0;border-top:1px solid #e2e8f0;">
                           <p style="margin:0 0 6px;font-size:11px;font-weight:600;color:#64748b;text-transform:uppercase;letter-spacing:0.06em;">Meeting Format</p>
                           <span style="display:inline-block;padding:4px 10px;border-radius:6px;background-color:${badgeBg};color:${badgeColor};font-size:13px;font-weight:600;">${escapeHtml(badgeText)}</span>
-                          <p style="margin:6px 0 0;font-size:13px;color:#475569;">${escapeHtml(isPhone ? "We will call you at your scheduled appointment time." : officeAddress)}</p>
+                          <p style="margin:6px 0 0;font-size:13px;color:#475569;">${escapeHtml(isPhone ? `${locationStr} — We will call you at your scheduled appointment time.` : locationStr)}</p>
                         </td>
                       </tr>
                       <tr>
@@ -698,7 +728,7 @@ function buildClientEmailContent(params: {
           <tr>
             <td style="padding:20px 40px 28px;background-color:#f8fafc;border-top:1px solid #e2e8f0;">
               <p style="margin:0 0 4px;font-size:13px;font-weight:600;color:#334155;">${escapeHtml(companyName)}</p>
-              <p style="margin:0;font-size:12px;color:#64748b;">${escapeHtml(officeAddress)} · ${escapeHtml(officePhone)}</p>
+              <p style="margin:0;font-size:12px;color:#64748b;">${escapeHtml(isInPerson ? officeAddress : locationStr)} · ${escapeHtml(officePhone)}</p>
             </td>
           </tr>`;
 
@@ -717,9 +747,10 @@ function buildOfficeAlertContent(params: {
   const { appt, serviceName, event } = params;
   const company = appt.company_snapshot;
   const companyName = company?.name || "Office";
-  const officeAddress = formatCompanyAddress(company);
-  const isPhone = appt.meeting_type === "phone";
-  const formatLabel = isPhone ? "Phone Call" : `In-Person (${officeAddress})`;
+  const meetingKind = getNormalizedMeetingKind(appt);
+  const formatBadge = formatMeetingTypeLabel(appt);
+  const locationStr = formatAppointmentLocation(appt);
+  const formatLabel = meetingKind === "in_person" ? `${formatBadge} (${locationStr})` : formatBadge;
   const dateMMDD = formatDateMMDDYYYY(appt.appointment_date);
   const timeRange = `${formatTime12(appt.start_time)} – ${formatTime12(appt.end_time)}`;
 
@@ -929,16 +960,15 @@ Deno.serve(async (req: Request) => {
 
       const company = appt.company_snapshot;
       const companyName = company?.name || "Stress Free Taxes";
-      const officeAddress = formatCompanyAddress(company);
-      const isPhone = appt.meeting_type === "phone";
-      const formatLabel = isPhone ? "Phone" : "In-Person";
+      const locationStr = formatAppointmentLocation(appt);
+      const formatLabel = formatMeetingTypeLabel(appt);
       const firstName = (appt.client_name || "Client").trim().split(/\s+/)[0] || "Client";
       const appointmentDate = formatDateMMDDYYYY(appt.appointment_date);
       const appointmentTime = formatTime12(appt.start_time);
       const callbackNumber = assignedProfile?.phone || company?.phone || DEFAULT_OFFICE_PHONE;
 
       const locationParts = [
-        isPhone ? `Phone (${serviceName})` : `In-Person: ${officeAddress} (${serviceName})`,
+        `${locationStr} (${serviceName})`,
         manageUrl ? `Manage: ${manageUrl}` : "",
       ].filter(Boolean);
 

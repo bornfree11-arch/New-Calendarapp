@@ -88,7 +88,11 @@ export function AppointmentForm({
     return fallbackPrimaryCompanyId;
   }, [profiles, currentUser, fallbackPrimaryCompanyId]);
 
-  const initialAssignedTo = appointment?.assigned_to || currentUser?.id || '';
+  const initialAssignedTo =
+    appointment?.assigned_to ||
+    (appointment?.is_personal ? appointment?.created_by : null) ||
+    currentUser?.id ||
+    '';
   const todayISO = formatDateISO(new Date());
   const defaultDateISO = (() => {
     if (appointment?.appointment_date) {
@@ -119,6 +123,7 @@ export function AppointmentForm({
   const [clientEmail, setClientEmail] = useState(appointment?.client_email || '');
   const [notes, setNotes] = useState(appointment?.notes || '');
   const [assignedTo, setAssignedTo] = useState(initialAssignedTo);
+  const [assignedManuallyChanged, setAssignedManuallyChanged] = useState(false);
   const [status, setStatus] = useState<AppointmentStatus>(() => {
     if (rescheduleMode) return 'Rescheduled';
     if (!appointment?.status) return 'Scheduled';
@@ -175,8 +180,11 @@ export function AppointmentForm({
     setAcknowledgedOverlaps(false);
     setError('');
     if (checked) {
-      if (currentUser?.id) {
-        setAssignedTo(currentUser.id);
+      if (!assignedManuallyChanged || !assignedTo) {
+        const creatorId = appointment?.created_by || currentUser?.id || assignedTo;
+        if (creatorId) {
+          setAssignedTo(creatorId);
+        }
       }
       setSendWhatsapp(false);
       setSelectedCustomerId(null);
@@ -453,7 +461,8 @@ export function AppointmentForm({
         if (clientPhone && !isValidPhoneNumber(clientPhone)) { setError('Please enter a valid US phone number: (555) 123-4567'); return; }
         if (clientEmail && !isValidEmail(clientEmail)) { setError('Please enter a valid email address.'); return; }
       }
-      const effectiveAssignedTo = isPersonal ? (currentUser?.id || assignedTo) : assignedTo;
+      const creatorFallbackId = appointment?.created_by || currentUser?.id || '';
+      const effectiveAssignedTo = assignedTo || (isPersonal ? creatorFallbackId : '');
       if (!effectiveAssignedTo) { setError('Please assign a coworker.'); return; }
       if (!Number.isFinite(duration) || duration < 5 || duration > 480) {
         setError('Duration must be between 5 and 480 minutes.');
@@ -643,7 +652,7 @@ export function AppointmentForm({
 
       const isManualReschedule = Boolean(appointment && rescheduleMode);
       if ((!appointment || isManualReschedule) && !isPersonal) {
-        const assignedProfile = profiles.find(p => p.id === assignedTo);
+        const assignedProfile = profiles.find(p => p.id === (savedAppt.assigned_to || effectiveAssignedTo));
         const compLabel = assignedComp?.name || savedAppt.company_snapshot?.name || 'Our Office';
         const appOrigin = typeof window !== 'undefined' ? window.location.origin : '';
         const emailApptPayload = {
@@ -661,6 +670,8 @@ export function AppointmentForm({
           client_email: savedAppt.client_email,
           notes: savedAppt.notes,
           assigned_to: savedAppt.assigned_to,
+          created_by: savedAppt.created_by ?? null,
+          is_personal: Boolean(savedAppt.is_personal),
           customer_id: savedAppt.customer_id ?? null,
           company_id: savedAppt.company_id ?? null,
           company_snapshot: savedAppt.company_snapshot,
@@ -1440,15 +1451,20 @@ export function AppointmentForm({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-sm font-medium text-slate-700 mb-1">
-                Assigned Coworker *{isPersonal && <span className="text-xs font-normal text-slate-400 ml-1">(locked to you)</span>}
+                Assigned Coworker *{isPersonal && <span className="text-xs font-normal text-slate-400 ml-1">(defaults to creator)</span>}
               </label>
               <select
-                value={isPersonal ? (currentUser?.id || assignedTo) : assignedTo}
-                onChange={(e) => setAssignedTo(e.target.value)}
-                disabled={isPersonal}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm disabled:bg-slate-100 disabled:text-slate-600 disabled:cursor-not-allowed"
+                value={assignedTo}
+                onChange={(e) => {
+                  setAssignedTo(e.target.value);
+                  setAssignedManuallyChanged(true);
+                }}
+                className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
               >
-                {activeProfiles.map(p => (
+                {(assignedTo && !activeProfiles.some(p => p.id === assignedTo)
+                  ? [...profiles.filter(p => p.id === assignedTo), ...activeProfiles]
+                  : activeProfiles
+                ).map(p => (
                   <option key={p.id} value={p.id}>
                     {p.full_name}{p.id === currentUser?.id ? ' (You)' : ''}
                   </option>

@@ -48,7 +48,7 @@ export function AppointmentDetails({
   const recurrenceLabel = formatRecurrenceLabel(appointment.recurrence_rule);
   const isRecurring = Boolean(appointment.recurrence_group_id) || Boolean(recurrenceLabel);
   const isAlreadyCancelled = normalizeAppointmentStatus(appointment.status) === 'cancelled';
-  const ownerProfile = creatorProfile || profile || currentUser || undefined;
+  const ownerProfile = profile || creatorProfile || currentUser || undefined;
   const [reminderStatus, setReminderStatus] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle');
   const [reminderError, setReminderError] = useState('');
   const [smsStatus, setSmsStatus] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle');
@@ -87,6 +87,9 @@ export function AppointmentDetails({
             start_time: appointment.start_time,
             end_time: appointment.end_time,
             appointment_type: appointment.appointment_type,
+            title: appointment.title ?? null,
+            meeting_type: appointment.meeting_type ?? 'in_person',
+            manage_token: appointment.manage_token ?? null,
             client_name: appointment.client_name,
             client_phone: isPersonal ? '' : appointment.client_phone,
             client_email: isPersonal ? '' : appointment.client_email,

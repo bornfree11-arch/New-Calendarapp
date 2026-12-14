@@ -307,15 +307,36 @@ export async function getAppointments(currentUserId?: string | null): Promise<Ap
   return filterVisibleAppointments((data || []) as Appointment[], uid);
 }
 
-export async function getAllAppointments(currentUserId?: string | null): Promise<Appointment[]> {
+export async function isUserAdmin(userId?: string | null): Promise<boolean> {
+  const uid = await resolveCurrentUserId(userId);
+  if (!uid) return false;
+  try {
+    const { data, error } = await supabase
+      .from('profiles')
+      .select('role')
+      .eq('id', uid)
+      .maybeSingle();
+    if (error || !data) return false;
+    return data.role === 'admin';
+  } catch {
+    return false;
+  }
+}
+
+export async function getAllAppointments(currentUserId?: string | null, isAdmin?: boolean): Promise<Appointment[]> {
   const uid = await resolveCurrentUserId(currentUserId);
+  const admin = isAdmin ?? (await isUserAdmin(uid));
   const { data, error } = await supabase
     .from('appointments')
     .select('*')
     .order('appointment_date', { ascending: false })
     .order('start_time', { ascending: true });
   if (error) throw error;
-  return filterVisibleAppointments((data || []) as Appointment[], uid);
+  const rows = (data || []).map(normalizeAppointment);
+  if (admin) {
+    return rows;
+  }
+  return filterVisibleAppointments(rows, uid);
 }
 
 export async function getCustomerAppointments(customerId: string, currentUserId?: string | null): Promise<Appointment[]> {
@@ -428,6 +449,20 @@ export async function saveAppointment(appt: Partial<Appointment> & { id?: string
       throw new Error(formatSupabaseError(fetchErr, 'Failed to load appointment for updating.'));
     }
 
+    const isPersonalEffective =
+      ('is_personal' in appt ? Boolean(appt.is_personal) : Boolean(existing?.is_personal)) ||
+      String(appt.appointment_type || existing?.appointment_type || '').trim().toLowerCase() === 'personal';
+
+    if (isPersonalEffective) {
+      const providedAssigned = typeof payload.assigned_to === 'string' ? payload.assigned_to.trim() : '';
+      if (!providedAssigned) {
+        const preservedAssignee = existing?.assigned_to || existing?.created_by || appt.created_by || actorId;
+        if (preservedAssignee) {
+          payload.assigned_to = preservedAssignee;
+        }
+      }
+    }
+
     const wasRecurring = Boolean(existing?.recurrence_group_id) && (existing?.recurrence_rule || 'none').toLowerCase() !== 'none';
     const newRule = (payload.recurrence_rule as string || 'none').toLowerCase();
     const isNowRecurring = newRule !== 'none';
@@ -534,6 +569,19 @@ export async function saveAppointment(appt: Partial<Appointment> & { id?: string
       await logAudit('UPDATE', 'appointments', `Updated appointment for "${normalized.client_name}"`, existing as unknown as Record<string, unknown>, normalized as unknown as Record<string, unknown>, actorId);
     }
     return normalized;
+  }
+
+  const isPersonalInsert =
+    Boolean(appt.is_personal) ||
+    String(appt.appointment_type || '').trim().toLowerCase() === 'personal';
+  if (isPersonalInsert) {
+    const providedAssigned = typeof payload.assigned_to === 'string' ? payload.assigned_to.trim() : '';
+    if (!providedAssigned) {
+      const fallbackAssignee = appt.created_by ?? actorId;
+      if (fallbackAssignee) {
+        payload.assigned_to = fallbackAssignee;
+      }
+    }
   }
 
   const recurrenceRule = (appt.recurrence_rule || 'none').toLowerCase();
@@ -1424,21 +1472,34 @@ export async function getTaskDetails(taskId: string): Promise<{ task: Task | nul
 }
 
 export async function createTask(input: {
+  user_id?: string;
   title: string;
   action_category: TaskActionCategory;
   notes?: string;
   due_date?: string | null;
   status?: TaskStatus;
 }): Promise<Task> {
+  const payload: {
+    user_id?: string;
+    title: string;
+    action_category: TaskActionCategory;
+    notes: string;
+    due_date: string | null;
+    status: TaskStatus;
+  } = {
+    title: input.title,
+    action_category: input.action_category,
+    notes: input.notes || '',
+    due_date: input.due_date ?? null,
+    status: input.status || 'Not Started',
+  };
+  if (input.user_id) {
+    payload.user_id = input.user_id;
+  }
+
   const { data, error } = await supabase
     .from('calendar_tasks')
-    .insert({
-      title: input.title,
-      action_category: input.action_category,
-      notes: input.notes || '',
-      due_date: input.due_date ?? null,
-      status: input.status || 'Not Started',
-    })
+    .insert(payload)
     .select('*')
     .single<Task>();
   if (error) throw error;
@@ -1619,7 +1680,7 @@ export async function retryFailedMessage(attemptId: string): Promise<{ success: 
     return { success: false, error: 'Could not load appointment for retry.' };
   }
 
-  const targetProfileId = appt.is_personal ? (appt.created_by || appt.assigned_to) : appt.assigned_to;
+  const targetProfileId = appt.is_personal ? (appt.assigned_to || appt.created_by) : appt.assigned_to;
   const { data: profile } = await supabase
     .from('profiles')
     .select('full_name, email, phone')

@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { useAuth } from '@/context/AuthContext';
 import {
   Task,
   Subtask,
@@ -18,23 +19,46 @@ import {
   deleteSubtask,
   createSubtasksBulk,
 } from '@/lib/store';
-import { formatDateLong, parseDateISO, formatDateISO } from '@/lib/dateUtils';
+import { formatDateLong } from '@/lib/dateUtils';
+import {
+  BirthdayLanguage,
+  ParsedBirthdayTask,
+  buildBirthdayGreeting,
+  getFirstName,
+  hasValidBirthdayEmail,
+  hasValidBirthdayPhone,
+  isBirthdayTask,
+  parseBirthdayTask,
+  resolveBirthdaySenderName,
+  resolveBirthdayTaskContext,
+  sendBirthdayEmail,
+  sendBirthdayWhatsApp,
+} from '@/utils/birthdayMessageHelper';
 import {
   X,
   Plus,
   Trash2,
   Check,
-  Clock,
   Calendar as CalendarIcon,
   Tag,
   Loader2,
   History,
+  Cake,
+  MessageCircle,
+  Mail,
+  Send,
+  CheckCircle2,
+  AlertCircle,
+  Phone,
 } from 'lucide-react';
 
 interface TaskDetailsModalProps {
   taskId: string | null;
   isNew: boolean;
   defaultDueDate?: string;
+  focusBirthdayPreview?: boolean;
+  initialBirthdayLanguage?: BirthdayLanguage;
+  initialBirthdayChannel?: 'whatsapp' | 'email';
   onClose: () => void;
   onChanged: () => void;
 }
@@ -55,7 +79,19 @@ const STATUS_COLORS: Record<TaskStatus, string> = {
   'Completed': 'bg-green-100 text-green-700',
 };
 
-export function TaskDetailsModal({ taskId, isNew, defaultDueDate, onClose, onChanged }: TaskDetailsModalProps) {
+export function TaskDetailsModal({
+  taskId,
+  isNew,
+  defaultDueDate,
+  focusBirthdayPreview,
+  initialBirthdayLanguage,
+  initialBirthdayChannel,
+  onClose,
+  onChanged,
+}: TaskDetailsModalProps) {
+  const { profile: currentUser } = useAuth();
+  const senderName = resolveBirthdaySenderName(currentUser?.full_name);
+
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -71,6 +107,24 @@ export function TaskDetailsModal({ taskId, isNew, defaultDueDate, onClose, onCha
   const [newSubtask, setNewSubtask] = useState('');
   const [pendingSubtasks, setPendingSubtasks] = useState<{ title: string }[]>([]);
 
+  const [birthdayContext, setBirthdayContext] = useState<ParsedBirthdayTask | null>(null);
+  const [greetingLanguage, setGreetingLanguage] = useState<BirthdayLanguage>('es');
+  const [addressToParent, setAddressToParent] = useState(false);
+  const [greetingSubject, setGreetingSubject] = useState('');
+  const [greetingMessage, setGreetingMessage] = useState('');
+  const [greetingEdited, setGreetingEdited] = useState(false);
+  const [sendingChannel, setSendingChannel] = useState<'whatsapp' | 'email' | null>(null);
+  const [sentChannels, setSentChannels] = useState<{ whatsapp?: boolean; email?: boolean }>({});
+  const [greetingFeedback, setGreetingFeedback] = useState<{
+    kind: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const greetingInteractedRef = useRef(false);
+  const hasAutoFocusedBirthdayRef = useRef(false);
+  const birthdaySectionRef = useRef<HTMLDivElement | null>(null);
+  const greetingSubjectInputRef = useRef<HTMLInputElement | null>(null);
+  const greetingMessageTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
   const load = useCallback(async () => {
     if (isNew) {
       setTask(null);
@@ -82,12 +136,22 @@ export function TaskDetailsModal({ taskId, isNew, defaultDueDate, onClose, onCha
       setSubtasks([]);
       setPendingSubtasks([]);
       setHistory([]);
+      setBirthdayContext(null);
+      setGreetingSubject('');
+      setGreetingMessage('');
+      setGreetingEdited(false);
+      greetingInteractedRef.current = false;
+      setSentChannels({});
+      setGreetingFeedback(null);
       setLoading(false);
       return;
     }
     if (!taskId) return;
     setLoading(true);
     setError('');
+    setGreetingFeedback(null);
+    setSentChannels({});
+    greetingInteractedRef.current = false;
     try {
       const { task: t, subtasks: st, history: h } = await getTaskDetails(taskId);
       if (!t) {
@@ -103,16 +167,179 @@ export function TaskDetailsModal({ taskId, isNew, defaultDueDate, onClose, onCha
       setStatus(t.status);
       setSubtasks(st);
       setHistory(h);
+
+      if (isBirthdayTask(t)) {
+        const initialParsed = parseBirthdayTask(t);
+        const initialLang = initialBirthdayLanguage ?? initialParsed.language;
+        const initialAddressToParent =
+          initialParsed.role === 'Dependent' || initialParsed.isUsingParentContact;
+        const initialGreeting = buildBirthdayGreeting({
+          fullName: initialParsed.fullName,
+          firstName: getFirstName(initialParsed.firstName || initialParsed.fullName),
+          role: initialParsed.role,
+          language: initialLang,
+          addressToParent: initialAddressToParent,
+          senderName,
+        });
+        setBirthdayContext(initialParsed);
+        setGreetingLanguage(initialLang);
+        setAddressToParent(initialAddressToParent);
+        setGreetingSubject(initialGreeting.subject);
+        setGreetingMessage(initialGreeting.message);
+        setGreetingEdited(false);
+
+        resolveBirthdayTaskContext(t)
+          .then((resolved) => {
+            setBirthdayContext(resolved);
+            if (!greetingInteractedRef.current) {
+              const resolvedLang = initialBirthdayLanguage ?? resolved.language;
+              const resolvedAddressToParent =
+                resolved.role === 'Dependent' || resolved.isUsingParentContact;
+              const resolvedGreeting = buildBirthdayGreeting({
+                fullName: resolved.fullName,
+                firstName: getFirstName(resolved.firstName || resolved.fullName),
+                role: resolved.role,
+                language: resolvedLang,
+                addressToParent: resolvedAddressToParent,
+                senderName,
+              });
+              setGreetingLanguage(resolvedLang);
+              setAddressToParent(resolvedAddressToParent);
+              setGreetingSubject(resolvedGreeting.subject);
+              setGreetingMessage(resolvedGreeting.message);
+            }
+          })
+          .catch(() => {
+            // Keep initial parsed notes
+          });
+      } else {
+        setBirthdayContext(null);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load task.');
     } finally {
       setLoading(false);
     }
-  }, [taskId, isNew, defaultDueDate]);
+  }, [taskId, isNew, defaultDueDate, initialBirthdayLanguage, senderName]);
 
   useEffect(() => {
+    hasAutoFocusedBirthdayRef.current = false;
     load();
   }, [load]);
+
+  useEffect(() => {
+    if (loading || isNew || !birthdayContext || hasAutoFocusedBirthdayRef.current) return;
+    if (!focusBirthdayPreview) return;
+
+    hasAutoFocusedBirthdayRef.current = true;
+    const rafId = requestAnimationFrame(() => {
+      birthdaySectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const targetInput =
+        initialBirthdayChannel === 'email'
+          ? greetingSubjectInputRef.current
+          : greetingMessageTextareaRef.current;
+      targetInput?.focus({ preventScroll: true });
+    });
+
+    return () => cancelAnimationFrame(rafId);
+  }, [loading, isNew, birthdayContext, focusBirthdayPreview, initialBirthdayChannel]);
+
+  function handleGreetingLanguageChange(nextLang: BirthdayLanguage) {
+    if (!birthdayContext) return;
+    greetingInteractedRef.current = true;
+    setGreetingLanguage(nextLang);
+    setGreetingFeedback(null);
+    const updatedGreeting = buildBirthdayGreeting({
+      fullName: birthdayContext.fullName,
+      firstName: getFirstName(birthdayContext.firstName || birthdayContext.fullName),
+      role: birthdayContext.role,
+      language: nextLang,
+      addressToParent,
+      senderName,
+    });
+    setGreetingSubject(updatedGreeting.subject);
+    setGreetingMessage(updatedGreeting.message);
+    setGreetingEdited(false);
+  }
+
+  function handleAddressToParentChange(nextVal: boolean) {
+    if (!birthdayContext) return;
+    greetingInteractedRef.current = true;
+    setAddressToParent(nextVal);
+    setGreetingFeedback(null);
+    const updatedGreeting = buildBirthdayGreeting({
+      fullName: birthdayContext.fullName,
+      firstName: getFirstName(birthdayContext.firstName || birthdayContext.fullName),
+      role: birthdayContext.role,
+      language: greetingLanguage,
+      addressToParent: nextVal,
+      senderName,
+    });
+    setGreetingSubject(updatedGreeting.subject);
+    setGreetingMessage(updatedGreeting.message);
+    setGreetingEdited(false);
+  }
+
+  async function handleSendWhatsAppGreeting() {
+    if (!task || !birthdayContext) return;
+    setSendingChannel('whatsapp');
+    setGreetingFeedback(null);
+    try {
+      const { updatedTask } = await sendBirthdayWhatsApp({
+        task,
+        parsed: birthdayContext,
+        language: greetingLanguage,
+        message: greetingMessage,
+        subject: greetingSubject,
+        senderName,
+      });
+      setTask(updatedTask);
+      setStatus(updatedTask.status);
+      setSentChannels((prev) => ({ ...prev, whatsapp: true }));
+      setGreetingFeedback({
+        kind: 'success',
+        text: `WhatsApp greeting opened for ${birthdayContext.phone} and logged. Task marked as ${updatedTask.status}.`,
+      });
+      onChanged();
+    } catch (err) {
+      setGreetingFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Failed to send WhatsApp greeting.',
+      });
+    } finally {
+      setSendingChannel(null);
+    }
+  }
+
+  async function handleSendEmailGreeting() {
+    if (!task || !birthdayContext) return;
+    setSendingChannel('email');
+    setGreetingFeedback(null);
+    try {
+      const { updatedTask } = await sendBirthdayEmail({
+        task,
+        parsed: birthdayContext,
+        language: greetingLanguage,
+        subject: greetingSubject,
+        message: greetingMessage,
+      });
+      setTask(updatedTask);
+      setStatus(updatedTask.status);
+      setSentChannels((prev) => ({ ...prev, email: true }));
+      setGreetingFeedback({
+        kind: 'success',
+        text: `Birthday email sent to ${birthdayContext.email} and logged. Task marked as ${updatedTask.status}.`,
+      });
+      onChanged();
+    } catch (err) {
+      setGreetingFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Failed to send birthday email.',
+      });
+    } finally {
+      setSendingChannel(null);
+    }
+  }
 
   async function handleSave() {
     setError('');
@@ -288,6 +515,213 @@ export function TaskDetailsModal({ taskId, isNew, defaultDueDate, onClose, onCha
                 />
               </div>
             </div>
+
+            {!isNew && task && birthdayContext && (
+              <div
+                ref={birthdaySectionRef}
+                tabIndex={-1}
+                className={`rounded-xl border bg-gradient-to-br from-amber-50/70 via-white to-teal-50/50 p-4 space-y-3 outline-none transition ${
+                  focusBirthdayPreview ? 'border-teal-400 ring-2 ring-teal-400/50' : 'border-amber-200'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <div className="w-7 h-7 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                      <Cake className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-800">Quick Birthday Greeting</h3>
+                      <p className="text-xs text-slate-500">
+                        {birthdayContext.fullName} · {birthdayContext.role}
+                        {birthdayContext.isUsingParentContact && (
+                          <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-medium">
+                            Parent/Taxpayer Contact
+                          </span>
+                        )}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => handleGreetingLanguageChange('es')}
+                      className={`px-2.5 py-1 text-xs font-semibold rounded-md transition ${
+                        greetingLanguage === 'es'
+                          ? 'bg-teal-600 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-800'
+                      }`}
+                    >
+                      ES
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleGreetingLanguageChange('en')}
+                      className={`px-2.5 py-1 text-xs font-semibold rounded-md transition ${
+                        greetingLanguage === 'en'
+                          ? 'bg-teal-600 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-800'
+                      }`}
+                    >
+                      EN
+                    </button>
+                  </div>
+                </div>
+
+                {birthdayContext.role === 'Dependent' && (
+                  <div className="flex items-center justify-between gap-2 text-xs bg-white/80 border border-amber-200/70 rounded-lg px-3 py-1.5">
+                    <span className="text-slate-600">
+                      Recipient tone:{' '}
+                      <strong className="text-slate-800">
+                        {addressToParent ? 'Addressing Parent/Taxpayer' : 'Direct to Recipient'}
+                      </strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleAddressToParentChange(!addressToParent)}
+                      className="text-teal-700 hover:text-teal-800 font-medium underline underline-offset-2"
+                    >
+                      {addressToParent ? 'Switch to Direct' : 'Address Parent'}
+                    </button>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                  <div className="flex items-center gap-2 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
+                    <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[10px] uppercase tracking-wide text-slate-400">
+                        {birthdayContext.isUsingParentPhone ? 'Parent/Taxpayer Phone' : 'Phone'}
+                      </div>
+                      <div className={`truncate font-medium ${hasValidBirthdayPhone(birthdayContext.phone) ? 'text-slate-700' : 'text-slate-400 italic'}`}>
+                        {hasValidBirthdayPhone(birthdayContext.phone) ? birthdayContext.phone : 'Not on file'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
+                    <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[10px] uppercase tracking-wide text-slate-400">
+                        {birthdayContext.isUsingParentEmail ? 'Parent/Taxpayer Email' : 'Email'}
+                      </div>
+                      <div className={`truncate font-medium ${hasValidBirthdayEmail(birthdayContext.email) ? 'text-slate-700' : 'text-slate-400 italic'}`}>
+                        {hasValidBirthdayEmail(birthdayContext.email) ? birthdayContext.email : 'Not on file'}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">Email Subject</label>
+                    <input
+                      ref={greetingSubjectInputRef}
+                      type="text"
+                      value={greetingSubject}
+                      onChange={(e) => {
+                        greetingInteractedRef.current = true;
+                        setGreetingSubject(e.target.value);
+                        setGreetingEdited(true);
+                      }}
+                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none transition"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-xs font-medium text-slate-600">
+                        Message ({greetingLanguage === 'es' ? 'Español' : 'English'})
+                      </label>
+                      {greetingEdited && (
+                        <button
+                          type="button"
+                          onClick={() => handleGreetingLanguageChange(greetingLanguage)}
+                          className="text-[11px] text-teal-700 hover:underline"
+                        >
+                          Reset template
+                        </button>
+                      )}
+                    </div>
+                    <textarea
+                      ref={greetingMessageTextareaRef}
+                      value={greetingMessage}
+                      onChange={(e) => {
+                        greetingInteractedRef.current = true;
+                        setGreetingMessage(e.target.value);
+                        setGreetingEdited(true);
+                      }}
+                      rows={7}
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none transition resize-y"
+                    />
+                  </div>
+                </div>
+
+                {greetingFeedback && (
+                  <div
+                    className={`flex items-start gap-2 text-xs rounded-lg px-3 py-2 border ${
+                      greetingFeedback.kind === 'success'
+                        ? 'bg-green-50 text-green-700 border-green-200'
+                        : 'bg-red-50 text-red-700 border-red-200'
+                    }`}
+                  >
+                    {greetingFeedback.kind === 'success' ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    )}
+                    <span>{greetingFeedback.text}</span>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={handleSendWhatsAppGreeting}
+                    disabled={!hasValidBirthdayPhone(birthdayContext.phone) || !greetingMessage.trim() || sendingChannel !== null}
+                    title={
+                      hasValidBirthdayPhone(birthdayContext.phone)
+                        ? `Open WhatsApp greeting to ${birthdayContext.phone}`
+                        : 'No valid phone number on file'
+                    }
+                    className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition shadow-xs disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    {sendingChannel === 'whatsapp' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : sentChannels.whatsapp ? (
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                    ) : (
+                      <MessageCircle className="w-3.5 h-3.5" />
+                    )}
+                    <span>{sentChannels.whatsapp ? 'WhatsApp Sent' : 'Send via WhatsApp'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSendEmailGreeting}
+                    disabled={!hasValidBirthdayEmail(birthdayContext.email) || !greetingMessage.trim() || !greetingSubject.trim() || sendingChannel !== null}
+                    title={
+                      hasValidBirthdayEmail(birthdayContext.email)
+                        ? `Send birthday email to ${birthdayContext.email}`
+                        : 'No valid email address on file'
+                    }
+                    className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white transition shadow-xs disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    {sendingChannel === 'email' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : sentChannels.email ? (
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                    ) : (
+                      <Send className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {sendingChannel === 'email'
+                        ? 'Sending...'
+                        : sentChannels.email
+                          ? 'Email Sent'
+                          : 'Send via Email'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div>
               <label className="block text-sm font-medium text-slate-700 mb-1">Notes</label>

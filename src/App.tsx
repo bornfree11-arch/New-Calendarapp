@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
 import { supabase } from '@/lib/supabase';
 import {
@@ -12,7 +12,7 @@ import { getUnacknowledgedFailureCount } from '@/lib/store';
 import { SetupScreen } from '@/screens/SetupScreen';
 import { LoginScreen } from '@/screens/LoginScreen';
 import { MonthlyView } from '@/screens/MonthlyView';
-import { DailyView } from '@/screens/DailyView';
+import { DailyView, BirthdayPreviewLaunchOptions } from '@/screens/DailyView';
 import { AllAppointmentsView } from '@/screens/AllAppointmentsView';
 import { AppointmentForm } from '@/components/AppointmentForm';
 import { AppointmentDetails } from '@/components/AppointmentDetails';
@@ -40,6 +40,7 @@ import { useAppointmentAlerts } from '@/lib/useAppointmentAlerts';
 import { getNotificationPermission, requestNotificationPermission } from '@/lib/alerts';
 import { addDays, parseDateISO, formatDateISO, formatTime12, isEmbedded, getDaysInMonth } from '@/lib/dateUtils';
 import { parsePublicBookingRoute } from '@/lib/bookingUtils';
+import { syncBirthdayTasksWindow, getTodayEasternISO, resolveDefaultAdminUserId } from '@/utils/birthdayTaskSync';
 import { PublicBookingPage } from '@/screens/PublicBookingPage';
 import { PublicManagePage } from '@/screens/PublicManagePage';
 import { Loader2, Clock, VolumeX, BellRing, X } from 'lucide-react';
@@ -72,6 +73,7 @@ function AppContent() {
   const [deleteAppointment, setDeleteAppointment] = useState<Appointment | null>(null);
   const [modal, setModal] = useState<Modal>(null);
   const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [profilesLoaded, setProfilesLoaded] = useState(false);
   const [companies, setCompanies] = useState<Company[]>([]);
   const [typeMappings, setTypeMappings] = useState<AppointmentTypeMapping[]>([]);
   const [dataVersion, setDataVersion] = useState(0);
@@ -80,8 +82,10 @@ function AppContent() {
   const [taskModalId, setTaskModalId] = useState<string | null>(null);
   const [taskModalIsNew, setTaskModalIsNew] = useState(false);
   const [taskModalDefaultDueDate, setTaskModalDefaultDueDate] = useState<string | undefined>(undefined);
+  const [taskModalBirthdayOptions, setTaskModalBirthdayOptions] = useState<BirthdayPreviewLaunchOptions | undefined>(undefined);
   const [messageFailureCount, setMessageFailureCount] = useState(0);
   const [focusOpen, setFocusOpen] = useState(false);
+  const lastAppLoadSyncRef = useRef<string | null>(null);
   const focusSession = useFocusSession({ profile, authLoading: loading });
   const { upcomingAlerts, dismissUpcomingAlert } = useAppointmentAlerts({
     profile,
@@ -98,6 +102,7 @@ function AppContent() {
         getTypeMappings(),
       ]);
       setProfiles(p);
+      setProfilesLoaded(true);
       setCompanies(c);
       setTypeMappings(m);
     } catch (err) {
@@ -108,11 +113,44 @@ function AppContent() {
   useEffect(() => {
     if (!profile) {
       setNeedsSetup(false);
+      setProfilesLoaded(false);
+      lastAppLoadSyncRef.current = null;
       return;
     }
     setNeedsSetup(false);
     loadReferenceData();
   }, [profile, dataVersion, loadReferenceData]);
+
+  const defaultAdminUserId = useMemo(
+    () => (profilesLoaded ? resolveDefaultAdminUserId(profile, profiles) : ''),
+    [profilesLoaded, profile, profiles],
+  );
+
+  useEffect(() => {
+    if (!profile || !profilesLoaded || !defaultAdminUserId) return;
+    const todayEasternISO = getTodayEasternISO();
+    const syncKey = `${profile.id}:${todayEasternISO}`;
+    if (lastAppLoadSyncRef.current === syncKey) return;
+
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const insertedCount = await syncBirthdayTasksWindow(todayEasternISO, defaultAdminUserId, 3, 3);
+        if (cancelled) return;
+        lastAppLoadSyncRef.current = syncKey;
+        if (insertedCount > 0) {
+          setDataVersion((v) => v + 1);
+        }
+      } catch {
+        // Best-effort background sync — never block calendar UI
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [profile, profilesLoaded, defaultAdminUserId]);
 
   // Load unacknowledged failure count and subscribe to realtime changes
   useEffect(() => {
@@ -486,8 +524,12 @@ function AppContent() {
               onToday={() => setSelectedDate(new Date())}
               onSlotClick={handleSlotClick}
               onAppointmentClick={handleAppointmentClick}
-              onTaskClick={(id) => { setTaskModalId(id); setTaskModalIsNew(false); }}
-              onAddTask={(defaultDate) => { setTaskModalDefaultDueDate(formatDateISO(defaultDate)); setTaskModalId(null); setTaskModalIsNew(true); }}
+              onTaskClick={(id, options) => {
+                setTaskModalId(id);
+                setTaskModalIsNew(false);
+                setTaskModalBirthdayOptions(options);
+              }}
+              onAddTask={(defaultDate) => { setTaskModalDefaultDueDate(formatDateISO(defaultDate)); setTaskModalId(null); setTaskModalIsNew(true); setTaskModalBirthdayOptions(undefined); }}
               dataVersion={dataVersion}
             />
           )}
@@ -600,7 +642,15 @@ function AppContent() {
           taskId={taskModalId}
           isNew={taskModalIsNew}
           defaultDueDate={taskModalDefaultDueDate}
-          onClose={() => { setTaskModalId(null); setTaskModalIsNew(false); setTaskModalDefaultDueDate(undefined); }}
+          focusBirthdayPreview={taskModalBirthdayOptions?.focusBirthdayPreview}
+          initialBirthdayLanguage={taskModalBirthdayOptions?.birthdayLanguage}
+          initialBirthdayChannel={taskModalBirthdayOptions?.birthdayChannel}
+          onClose={() => {
+            setTaskModalId(null);
+            setTaskModalIsNew(false);
+            setTaskModalDefaultDueDate(undefined);
+            setTaskModalBirthdayOptions(undefined);
+          }}
           onChanged={() => setDataVersion(v => v + 1)}
         />
       )}

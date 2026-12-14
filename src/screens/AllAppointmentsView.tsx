@@ -95,6 +95,7 @@ export function AllAppointmentsView({
   onStatusUpdated,
 }: AllAppointmentsViewProps) {
   const { profile: currentUser } = useAuth();
+  const isAdmin = currentUser?.role === 'admin';
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -129,7 +130,7 @@ export function AllAppointmentsView({
     setLoading(true);
     setError('');
     try {
-      const data = await getAllAppointments(currentUser?.id ?? null);
+      const data = await getAllAppointments(currentUser?.id ?? null, isAdmin);
       setAppointments(data);
       setNowMs(Date.now());
     } catch (err) {
@@ -137,7 +138,7 @@ export function AllAppointmentsView({
     } finally {
       setLoading(false);
     }
-  }, [currentUser?.id]);
+  }, [currentUser?.id, isAdmin]);
 
   useEffect(() => {
     loadAll();
