@@ -35,6 +35,7 @@ import { YearSidebar } from '@/components/YearSidebar';
 import { PlannerBinder } from '@/components/PlannerBinder';
 import { ColorLegend } from '@/components/ColorLegend';
 import { TimerExpiredPopup } from '@/components/TimerExpiredPopup';
+import { ImportantContactsModal } from '@/components/ImportantContactsModal';
 import { useFocusSession } from '@/lib/useFocusSession';
 import { useAppointmentAlerts } from '@/lib/useAppointmentAlerts';
 import { getNotificationPermission, requestNotificationPermission } from '@/lib/alerts';
@@ -85,6 +86,7 @@ function AppContent() {
   const [taskModalBirthdayOptions, setTaskModalBirthdayOptions] = useState<BirthdayPreviewLaunchOptions | undefined>(undefined);
   const [messageFailureCount, setMessageFailureCount] = useState(0);
   const [focusOpen, setFocusOpen] = useState(false);
+  const [importantContactsOpen, setImportantContactsOpen] = useState(false);
   const lastAppLoadSyncRef = useRef<string | null>(null);
   const focusSession = useFocusSession({ profile, authLoading: loading });
   const { upcomingAlerts, dismissUpcomingAlert } = useAppointmentAlerts({
@@ -341,6 +343,7 @@ function AppContent() {
         focusRemainingMs={focusSession.remainingMs}
         focusIsPaused={focusSession.isPaused}
         onOpenFocus={() => setFocusOpen(true)}
+        onOpenImportantContacts={() => setImportantContactsOpen(true)}
       />
 
       <div className="flex min-h-[calc(100vh-3.5rem)] bg-slate-50">
@@ -669,6 +672,12 @@ function AppContent() {
           onSkip={() => focusSession.advanceToNextTask('skipped')}
           onDismiss={focusSession.dismissExpiredPopup}
           onOpenFocus={() => setFocusOpen(true)}
+        />
+      )}
+
+      {importantContactsOpen && (
+        <ImportantContactsModal
+          onClose={() => setImportantContactsOpen(false)}
         />
       )}
     </>

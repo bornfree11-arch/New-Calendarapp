@@ -3,7 +3,7 @@ import { getTasks } from '@/lib/store';
 import { Task } from '@/types';
 import { CATEGORY_COLORS, STATUS_COLORS } from '@/components/TaskDetailsModal';
 import { formatDateMedium, parseDateISO } from '@/lib/dateUtils';
-import { ListTodo, Loader2, Plus } from 'lucide-react';
+import { ListTodo, Loader2, Plus, Lock } from 'lucide-react';
 
 interface CompactTaskListProps {
   onOpenTask: (taskId: string) => void;
@@ -47,22 +47,30 @@ export function CompactTaskList({ onOpenTask, onOpenTasksScreen, onNewTask, data
 
   return (
     <div className="bg-white rounded-xl border border-slate-200 p-4">
-      <div className="flex items-center justify-between mb-3">
-        <button
-          onClick={onOpenTasksScreen}
-          className="flex items-center gap-1.5 text-sm font-semibold text-slate-700 hover:text-teal-600 transition"
-        >
-          <ListTodo className="w-4 h-4 text-teal-600" />
-          My Tasks
-          <span className="text-xs font-normal text-slate-400">({incompleteCount} open)</span>
-        </button>
-        <button
-          onClick={onNewTask}
-          className="p-1 text-teal-600 hover:bg-teal-50 rounded-lg transition"
-          title="New task"
-        >
-          <Plus className="w-4 h-4" />
-        </button>
+      <div className="flex items-baseline justify-between gap-2 border-b border-slate-100 pb-2.5 mb-3">
+        <div className="flex items-center gap-2">
+          <button
+            onClick={onOpenTasksScreen}
+            className="flex items-center gap-1.5 text-sm font-semibold text-slate-700 hover:text-teal-600 transition text-left"
+          >
+            <ListTodo className="w-4 h-4 text-teal-600 shrink-0" />
+            <span>My Tasks</span>
+            <span className="text-xs font-normal text-slate-400">({incompleteCount} open)</span>
+          </button>
+        </div>
+        <div className="flex items-center gap-2.5">
+          <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+            <Lock className="w-3 h-3" />
+            <span>Private to you</span>
+          </span>
+          <button
+            onClick={onNewTask}
+            className="p-1 text-teal-600 hover:bg-teal-50 rounded-lg transition"
+            title="New task"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {loading ? (

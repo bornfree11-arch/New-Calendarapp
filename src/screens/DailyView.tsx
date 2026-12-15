@@ -434,21 +434,27 @@ export function DailyView({
           {/* Right Page: Tasks Panel */}
           <aside className="w-full lg:flex-[2] min-w-0 lg:pl-3 lg:sticky lg:top-[72px] lg:self-start flex flex-col gap-3 lg:gap-4 lg:max-h-[calc(100dvh-110px)]">
             <div className="bg-white/95 rounded-xl border border-slate-200 p-4 flex flex-col flex-1 min-h-0">
-              <div className="flex items-center justify-between mb-3 shrink-0">
+              <div className="flex items-baseline justify-between gap-2 border-b border-slate-100 pb-2.5 mb-3 shrink-0">
                 <div className="flex items-center gap-2">
-                  <h3 className="text-sm font-semibold text-slate-700">Tasks</h3>
+                  <h3 className="text-sm font-semibold text-slate-700">My Tasks</h3>
                   {hasAnyTask && (
                     <span className="text-xs text-slate-400 tabular-nums">({pastDueTasks.length + todayTasks.length + tomorrowTasks.length})</span>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onAddTask(date)}
-                  className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-teal-600 hover:bg-teal-700 rounded-lg transition whitespace-nowrap"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add Task</span>
-                </button>
+                <div className="flex items-center gap-2.5">
+                  <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                    <Lock className="w-3 h-3" />
+                    <span>Private to you</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onAddTask(date)}
+                    className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-teal-600 hover:bg-teal-700 rounded-lg transition whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Task</span>
+                  </button>
+                </div>
               </div>
 
               <div className="overflow-y-auto flex-1 min-h-0">

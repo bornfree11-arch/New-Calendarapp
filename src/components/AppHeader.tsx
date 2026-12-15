@@ -9,6 +9,7 @@ import {
   BellOff,
   Timer,
   Pause,
+  BookUser,
 } from 'lucide-react';
 import { FocusSession, FocusSessionTask, isLightColor } from '@/types';
 
@@ -18,6 +19,7 @@ interface AppHeaderProps {
   focusRemainingMs?: number;
   focusIsPaused?: boolean;
   onOpenFocus?: () => void;
+  onOpenImportantContacts?: () => void;
 }
 
 export function AppHeader({
@@ -26,6 +28,7 @@ export function AppHeader({
   focusRemainingMs,
   focusIsPaused,
   onOpenFocus,
+  onOpenImportantContacts,
 }: AppHeaderProps) {
   const { profile, signOut } = useAuth();
   const [showBlockedHelp, setShowBlockedHelp] = useState(false);
@@ -47,8 +50,20 @@ export function AppHeader({
           </h1>
         </div>
 
-        {/* Right: Active Focus Timer, Alerts Utility, User Profile & Log Out */}
+        {/* Right: Important Phone Numbers, Active Focus Timer, Alerts Utility, User Profile & Log Out */}
         <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 min-w-0">
+          {onOpenImportantContacts && (
+            <button
+              type="button"
+              onClick={onOpenImportantContacts}
+              title="Important Phone Numbers"
+              aria-label="Important Phone Numbers"
+              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium bg-teal-50 hover:bg-teal-100 text-teal-700 border border-teal-200 rounded-full transition shrink-0 whitespace-nowrap"
+            >
+              <BookUser className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Important Phone Numbers</span>
+            </button>
+          )}
           {focusSession && focusCurrentTask && focusSession.status === 'active' && onOpenFocus && (
             <button
               type="button"
