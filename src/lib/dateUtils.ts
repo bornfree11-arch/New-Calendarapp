@@ -1,3 +1,9 @@
+import {
+  parseRecurrenceRule,
+  generateRecurrenceDates,
+  formatCompactRecurrenceLabel,
+} from '@/utils/recurrenceEngine';
+
 export const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December',
@@ -173,6 +179,7 @@ export function isEmbedded(): boolean {
   return new URLSearchParams(window.location.search).get('embedded') === 'true';
 }
 
+
 export const DEFAULT_RECURRENCE_COUNTS: Record<'weekly' | 'monthly' | 'yearly', number> = {
   weekly: 52,
   monthly: 24,
@@ -185,55 +192,15 @@ export function generateRecurringOccurrenceDates(
   endDateISO?: string | null,
 ): string[] {
   if (!startDateISO || !/^\d{4}-\d{2}-\d{2}$/.test(startDateISO)) return [];
-  const normalizedRule = (rule || 'none').toLowerCase();
-  if (normalizedRule !== 'weekly' && normalizedRule !== 'monthly' && normalizedRule !== 'yearly') {
+  const parsed = parseRecurrenceRule(rule, endDateISO, startDateISO);
+  if (!parsed) {
     return [startDateISO];
   }
-
-  const [startYear, startMonth, startDay] = startDateISO.split('-').map(Number);
-  const hasEndDate = Boolean(endDateISO && /^\d{4}-\d{2}-\d{2}$/.test(endDateISO));
-  const maxCount = hasEndDate
-    ? 500
-    : DEFAULT_RECURRENCE_COUNTS[normalizedRule];
-
-  const dates: string[] = [];
-
-  for (let i = 0; i < maxCount; i++) {
-    let occDateISO: string;
-
-    if (normalizedRule === 'weekly') {
-      const d = new Date(startYear, startMonth - 1, startDay + i * 7, 12, 0, 0);
-      occDateISO = formatDateISO(d);
-    } else if (normalizedRule === 'monthly') {
-      const totalMonths = startYear * 12 + (startMonth - 1) + i;
-      const targetYear = Math.floor(totalMonths / 12);
-      const targetMonth = (totalMonths % 12) + 1;
-      const maxDay = getDaysInMonth(targetYear, targetMonth - 1);
-      const targetDay = Math.min(startDay, maxDay);
-      occDateISO = `${targetYear}-${String(targetMonth).padStart(2, '0')}-${String(targetDay).padStart(2, '0')}`;
-    } else {
-      const targetYear = startYear + i;
-      const targetMonth = startMonth;
-      const maxDay = getDaysInMonth(targetYear, targetMonth - 1);
-      const targetDay = Math.min(startDay, maxDay);
-      occDateISO = `${targetYear}-${String(targetMonth).padStart(2, '0')}-${String(targetDay).padStart(2, '0')}`;
-    }
-
-    if (hasEndDate && occDateISO > endDateISO!) {
-      break;
-    }
-
-    dates.push(occDateISO);
-  }
-
-  return dates;
+  return generateRecurrenceDates(parsed, startDateISO);
 }
 
 export function formatRecurrenceLabel(rule?: string | null): string {
-  const s = (rule || '').trim().toLowerCase();
-  if (s === 'weekly') return 'Weekly';
-  if (s === 'monthly') return 'Monthly';
-  if (s === 'yearly') return 'Yearly';
-  return '';
+  return formatCompactRecurrenceLabel(rule);
 }
+
 

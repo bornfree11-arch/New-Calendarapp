@@ -30,6 +30,7 @@ interface UseFocusSessionArgs {
 interface SavedPauseState {
   taskIndex: number;
   remainingMs: number;
+  pausedSinceMs?: number;
 }
 
 const PAUSE_STORAGE_PREFIX = 'focus-pause-';
@@ -40,7 +41,7 @@ function getPauseStorageKey(sessionId: string): string {
   return `${PAUSE_STORAGE_PREFIX}${sessionId}`;
 }
 
-function readSavedPause(sessionId: string, taskIndex: number): number | null {
+function readSavedPause(sessionId: string, taskIndex: number): { remainingMs: number; pausedSinceMs?: number } | null {
   try {
     const raw = localStorage.getItem(getPauseStorageKey(sessionId));
     if (!raw) return null;
@@ -51,7 +52,10 @@ function readSavedPause(sessionId: string, taskIndex: number): number | null {
       typeof parsed.remainingMs === 'number' &&
       parsed.remainingMs > 0
     ) {
-      return parsed.remainingMs;
+      return {
+        remainingMs: parsed.remainingMs,
+        pausedSinceMs: typeof parsed.pausedSinceMs === 'number' ? parsed.pausedSinceMs : undefined,
+      };
     }
     return null;
   } catch {
@@ -59,15 +63,20 @@ function readSavedPause(sessionId: string, taskIndex: number): number | null {
   }
 }
 
-function writeSavedPause(sessionId: string, taskIndex: number, remainingMs: number): void {
+function writeSavedPause(sessionId: string, taskIndex: number, remainingMs: number, pausedSinceMs: number): void {
   try {
     localStorage.setItem(
       getPauseStorageKey(sessionId),
-      JSON.stringify({ taskIndex, remainingMs } satisfies SavedPauseState),
+      JSON.stringify({ taskIndex, remainingMs, pausedSinceMs } satisfies SavedPauseState),
     );
   } catch {
     // Ignore storage errors
   }
+}
+
+function computeDeltaSeconds(startMs: number | null | undefined, endMs: number): number {
+  if (typeof startMs !== 'number' || !Number.isFinite(startMs)) return 0;
+  return Math.max(0, Math.round((endMs - startMs) / 1000));
 }
 
 function clearSavedPause(sessionId: string): void {
@@ -132,6 +141,8 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
   const [pausedRemainingMs, setPausedRemainingMs] = useState<number | null>(null);
   const sessionRef = useRef<FocusSession | null>(null);
   const loadRequestIdRef = useRef(0);
+  const mutationSeqRef = useRef(0);
+  const pausedSinceMsRef = useRef<number | null>(null);
 
   // Track which task expiration / halfway mark we've already triggered
   const notifiedKeyRef = useRef<string | null>(null);
@@ -141,6 +152,35 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
   const [halfwayAlertTask, setHalfwayAlertTask] = useState<FocusSessionTask | null>(null);
 
   sessionRef.current = session;
+
+  const restorePauseState = useCallback((s: FocusSession | null) => {
+    if (s && s.status === 'active') {
+      const task = s.tasks[s.current_task_index];
+      const saved = readSavedPause(s.id, s.current_task_index);
+      const dbPausedSince = typeof task?.pausedSinceMs === 'number' ? task.pausedSinceMs : null;
+
+      if (dbPausedSince !== null) {
+        const fallbackRemaining = s.task_deadline_at
+          ? Math.max(0, new Date(s.task_deadline_at).getTime() - dbPausedSince)
+          : 0;
+        const rem = saved ? saved.remainingMs : fallbackRemaining;
+        pausedSinceMsRef.current = dbPausedSince;
+        setIsPaused(true);
+        setPausedRemainingMs(rem);
+        return;
+      }
+
+      if (saved !== null) {
+        pausedSinceMsRef.current = typeof saved.pausedSinceMs === 'number' ? saved.pausedSinceMs : Date.now();
+        setIsPaused(true);
+        setPausedRemainingMs(saved.remainingMs);
+        return;
+      }
+    }
+    pausedSinceMsRef.current = null;
+    setIsPaused(false);
+    setPausedRemainingMs(null);
+  }, []);
 
   // Tick every second to refresh countdown display when not paused
   useEffect(() => {
@@ -164,27 +204,16 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
     try {
       const s = await getActiveFocusSession();
       if (requestId !== loadRequestIdRef.current) return;
-      if (s && s.status === 'active') {
-        const savedPausedMs = readSavedPause(s.id, s.current_task_index);
-        if (savedPausedMs !== null) {
-          setIsPaused(true);
-          setPausedRemainingMs(savedPausedMs);
-        } else {
-          setIsPaused(false);
-          setPausedRemainingMs(null);
-        }
-      } else {
-        setIsPaused(false);
-        setPausedRemainingMs(null);
-      }
+      restorePauseState(s);
       setSession(s);
     } catch {
       if (requestId !== loadRequestIdRef.current) return;
       setSession(null);
+      pausedSinceMsRef.current = null;
       setIsPaused(false);
       setPausedRemainingMs(null);
     }
-  }, []);
+  }, [restorePauseState]);
 
   // Re-run loading when the authenticated user changes or becomes available
   useEffect(() => {
@@ -192,6 +221,7 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
     if (!profile) {
       ++loadRequestIdRef.current;
       setSession(null);
+      pausedSinceMsRef.current = null;
       setIsPaused(false);
       setPausedRemainingMs(null);
       notifiedKeyRef.current = null;
@@ -320,68 +350,133 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
 
     const existing = await getActiveFocusSession();
     if (existing) {
-      const savedPausedMs = readSavedPause(existing.id, existing.current_task_index);
-      if (savedPausedMs !== null) {
-        setIsPaused(true);
-        setPausedRemainingMs(savedPausedMs);
-      } else {
-        setIsPaused(false);
-        setPausedRemainingMs(null);
-      }
+      restorePauseState(existing);
       setSession(existing);
       return existing;
     }
 
-    const startedAt = new Date().toISOString();
+    const nowMs = Date.now();
+    const startedAt = new Date(nowMs).toISOString();
     const totalMinutes = tasks[0].hours * 60 + tasks[0].minutes;
-    const deadline = new Date(Date.now() + totalMinutes * 60_000).toISOString();
+    const deadline = new Date(nowMs + totalMinutes * 60_000).toISOString();
+
+    const initializedTasks: FocusSessionTask[] = tasks.map((task, idx) => ({
+      ...task,
+      activeSeconds: 0,
+      pausedSeconds: 0,
+      pausedSinceMs: null,
+      lastResumedAtMs: idx === 0 ? nowMs : null,
+    }));
 
     try {
-      const s = await createFocusSession(tasks, startedAt, deadline);
+      const s = await createFocusSession(initializedTasks, startedAt, deadline);
       notifiedKeyRef.current = null;
       halfwayKeyRef.current = null;
+      pausedSinceMsRef.current = null;
       setIsPaused(false);
       setPausedRemainingMs(null);
       setExpiredTask(null);
       setCompletionAlertTask(null);
-      setNow(Date.now());
+      setNow(nowMs);
+      sessionRef.current = s;
       setSession(s);
       return s;
     } catch (err) {
       const recovered = await getActiveFocusSession();
       if (recovered) {
+        restorePauseState(recovered);
+        sessionRef.current = recovered;
         setSession(recovered);
         return recovered;
       }
       throw err;
     }
-  }, []);
+  }, [restorePauseState]);
 
-  const pauseSession = useCallback(() => {
+  const pauseSession = useCallback(async () => {
     const s = sessionRef.current;
     if (!s || s.status !== 'active' || isPaused || !s.task_deadline_at) return;
-    const exactRemainingMs = Math.max(0, new Date(s.task_deadline_at).getTime() - Date.now());
+    const nowMs = Date.now();
+    const exactRemainingMs = Math.max(0, new Date(s.task_deadline_at).getTime() - nowMs);
     if (exactRemainingMs <= 0) return;
 
+    const seq = ++mutationSeqRef.current;
     unlockAudio();
-    writeSavedPause(s.id, s.current_task_index, exactRemainingMs);
+
+    const taskIndex = s.current_task_index;
+    const updatedTasks = s.tasks.map((task, idx) => {
+      if (idx !== taskIndex) return task;
+      const segmentStartMs =
+        typeof task.lastResumedAtMs === 'number'
+          ? task.lastResumedAtMs
+          : s.task_started_at
+            ? new Date(s.task_started_at).getTime()
+            : nowMs;
+      const activeDelta = computeDeltaSeconds(segmentStartMs, nowMs);
+      return {
+        ...task,
+        activeSeconds: (task.activeSeconds ?? 0) + activeDelta,
+        pausedSeconds: task.pausedSeconds ?? 0,
+        pausedSinceMs: nowMs,
+        lastResumedAtMs: null,
+      };
+    });
+
+    pausedSinceMsRef.current = nowMs;
+    writeSavedPause(s.id, taskIndex, exactRemainingMs, nowMs);
+
+    const optimisticSession: FocusSession = { ...s, tasks: updatedTasks };
+    sessionRef.current = optimisticSession;
     setPausedRemainingMs(exactRemainingMs);
     setIsPaused(true);
+    setSession(optimisticSession);
+
+    try {
+      const updated = await updateFocusSession(s.id, { tasks: updatedTasks });
+      if (mutationSeqRef.current === seq) {
+        sessionRef.current = updated;
+        setSession(updated);
+      }
+    } catch {
+      // Local state & localStorage still retain pause timing; subsequent resume/advance will persist it.
+    }
   }, [isPaused]);
 
   const resumeSession = useCallback(async () => {
     const s = sessionRef.current;
     if (!s || s.status !== 'active' || !isPaused || pausedRemainingMs === null) return;
 
+    const seq = ++mutationSeqRef.current;
     unlockAudio();
-    const newDeadline = new Date(Date.now() + pausedRemainingMs).toISOString();
+    const nowMs = Date.now();
+    const newDeadline = new Date(nowMs + pausedRemainingMs).toISOString();
+    const taskIndex = s.current_task_index;
+
+    const updatedTasks = s.tasks.map((task, idx) => {
+      if (idx !== taskIndex) return task;
+      const pausedSince = typeof task.pausedSinceMs === 'number' ? task.pausedSinceMs : pausedSinceMsRef.current;
+      const pausedDelta = computeDeltaSeconds(pausedSince, nowMs);
+      return {
+        ...task,
+        activeSeconds: task.activeSeconds ?? 0,
+        pausedSeconds: (task.pausedSeconds ?? 0) + pausedDelta,
+        pausedSinceMs: null,
+        lastResumedAtMs: nowMs,
+      };
+    });
+
     const updated = await updateFocusSession(s.id, {
+      tasks: updatedTasks,
       task_deadline_at: newDeadline,
     });
+    if (mutationSeqRef.current !== seq) return;
+
     clearSavedPause(s.id);
+    pausedSinceMsRef.current = null;
     setIsPaused(false);
     setPausedRemainingMs(null);
-    setNow(Date.now());
+    setNow(nowMs);
+    sessionRef.current = updated;
     setSession(updated);
   }, [isPaused, pausedRemainingMs]);
 
@@ -389,6 +484,7 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
     const s = sessionRef.current;
     if (!s) return;
 
+    ++mutationSeqRef.current;
     stopRepeatingCompletionChime();
     stopTitleFlash('focus-complete');
     stopTitleFlash('focus-halfway');
@@ -397,16 +493,24 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
     await deleteFocusSession(s.id);
     notifiedKeyRef.current = null;
     halfwayKeyRef.current = null;
+    pausedSinceMsRef.current = null;
     setIsPaused(false);
     setPausedRemainingMs(null);
     setExpiredTask(null);
     setCompletionAlertTask(null);
+    sessionRef.current = null;
     setSession(null);
   }, []);
 
   const advanceToNextTask = useCallback(async (outcome: 'completed' | 'skipped') => {
     const s = sessionRef.current;
-    if (!s || !currentTask) return;
+    if (!s) return;
+    const taskIndex = s.current_task_index;
+    const activeTask = s.tasks[taskIndex];
+    if (!activeTask) return;
+
+    const seq = ++mutationSeqRef.current;
+    const nowMs = Date.now();
 
     stopRepeatingCompletionChime();
     stopTitleFlash('focus-complete');
@@ -414,16 +518,64 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
     clearSavedPause(s.id);
 
     const completedIds = outcome === 'completed'
-      ? [...s.completed_task_ids, currentTask.taskId]
+      ? [...s.completed_task_ids, activeTask.taskId]
       : s.completed_task_ids;
     const skippedIds = outcome === 'skipped'
-      ? [...s.skipped_task_ids, currentTask.taskId]
+      ? [...s.skipped_task_ids, activeTask.taskId]
       : s.skipped_task_ids;
 
-    const nextIndex = s.current_task_index + 1;
+    const nextIndex = taskIndex + 1;
+    const isSessionFinished = nextIndex >= s.tasks.length;
 
-    if (nextIndex >= s.tasks.length) {
+    const updatedTasks = s.tasks.map((task, idx) => {
+      if (idx === taskIndex) {
+        const pausedSince = typeof task.pausedSinceMs === 'number'
+          ? task.pausedSinceMs
+          : isPaused
+            ? pausedSinceMsRef.current
+            : null;
+        if (pausedSince !== null) {
+          const pausedDelta = computeDeltaSeconds(pausedSince, nowMs);
+          return {
+            ...task,
+            activeSeconds: task.activeSeconds ?? 0,
+            pausedSeconds: (task.pausedSeconds ?? 0) + pausedDelta,
+            pausedSinceMs: null,
+            lastResumedAtMs: null,
+          };
+        }
+        const segmentStartMs =
+          typeof task.lastResumedAtMs === 'number'
+            ? task.lastResumedAtMs
+            : s.task_started_at
+              ? new Date(s.task_started_at).getTime()
+              : nowMs;
+        const activeDelta = computeDeltaSeconds(segmentStartMs, nowMs);
+        return {
+          ...task,
+          activeSeconds: (task.activeSeconds ?? 0) + activeDelta,
+          pausedSeconds: task.pausedSeconds ?? 0,
+          pausedSinceMs: null,
+          lastResumedAtMs: null,
+        };
+      }
+
+      if (!isSessionFinished && idx === nextIndex) {
+        return {
+          ...task,
+          activeSeconds: 0,
+          pausedSeconds: 0,
+          pausedSinceMs: null,
+          lastResumedAtMs: nowMs,
+        };
+      }
+
+      return task;
+    });
+
+    if (isSessionFinished) {
       const updated = await updateFocusSession(s.id, {
+        tasks: updatedTasks,
         current_task_index: nextIndex,
         completed_task_ids: completedIds,
         skipped_task_ids: skippedIds,
@@ -431,42 +583,50 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
         task_deadline_at: null,
         status: 'completed',
       });
+      if (mutationSeqRef.current !== seq) return;
       notifiedKeyRef.current = null;
       halfwayKeyRef.current = null;
+      pausedSinceMsRef.current = null;
       setIsPaused(false);
       setPausedRemainingMs(null);
       setExpiredTask(null);
       setCompletionAlertTask(null);
+      sessionRef.current = updated;
       setSession(updated);
       return;
     }
 
-    const nextTask = s.tasks[nextIndex];
+    const nextTask = updatedTasks[nextIndex];
     const nextMinutes = nextTask.hours * 60 + nextTask.minutes;
-    const nextStartedAt = new Date().toISOString();
-    const nextDeadline = new Date(Date.now() + nextMinutes * 60_000).toISOString();
+    const nextStartedAt = new Date(nowMs).toISOString();
+    const nextDeadline = new Date(nowMs + nextMinutes * 60_000).toISOString();
 
     const updated = await updateFocusSession(s.id, {
+      tasks: updatedTasks,
       current_task_index: nextIndex,
       completed_task_ids: completedIds,
       skipped_task_ids: skippedIds,
       task_started_at: nextStartedAt,
       task_deadline_at: nextDeadline,
     });
+    if (mutationSeqRef.current !== seq) return;
     notifiedKeyRef.current = null;
     halfwayKeyRef.current = null;
+    pausedSinceMsRef.current = null;
     setIsPaused(false);
     setPausedRemainingMs(null);
     setExpiredTask(null);
     setCompletionAlertTask(null);
-    setNow(Date.now());
+    setNow(nowMs);
+    sessionRef.current = updated;
     setSession(updated);
-  }, [currentTask]);
+  }, [isPaused]);
 
   const postpone = useCallback(async (extraMinutes: number) => {
     const s = sessionRef.current;
     if (!s || !s.task_deadline_at) return;
 
+    const seq = ++mutationSeqRef.current;
     stopRepeatingCompletionChime();
     stopTitleFlash('focus-complete');
 
@@ -474,23 +634,63 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
     const nowMs = Date.now();
     const startMs = baseDeadline < nowMs ? nowMs : baseDeadline;
     const newDeadline = new Date(startMs + extraMinutes * 60_000).toISOString();
+    const taskIndex = s.current_task_index;
+
+    const updatedTasks = s.tasks.map((task, idx) => {
+      if (idx !== taskIndex) return task;
+      const pausedSince = typeof task.pausedSinceMs === 'number'
+        ? task.pausedSinceMs
+        : isPaused
+          ? pausedSinceMsRef.current
+          : null;
+      if (pausedSince !== null) {
+        const pausedDelta = computeDeltaSeconds(pausedSince, nowMs);
+        return {
+          ...task,
+          activeSeconds: task.activeSeconds ?? 0,
+          pausedSeconds: (task.pausedSeconds ?? 0) + pausedDelta,
+          pausedSinceMs: null,
+          lastResumedAtMs: nowMs,
+        };
+      }
+      const segmentStartMs =
+        typeof task.lastResumedAtMs === 'number'
+          ? task.lastResumedAtMs
+          : s.task_started_at
+            ? new Date(s.task_started_at).getTime()
+            : nowMs;
+      const activeDelta = computeDeltaSeconds(segmentStartMs, nowMs);
+      return {
+        ...task,
+        activeSeconds: (task.activeSeconds ?? 0) + activeDelta,
+        pausedSeconds: task.pausedSeconds ?? 0,
+        pausedSinceMs: null,
+        lastResumedAtMs: nowMs,
+      };
+    });
+
     const updated = await updateFocusSession(s.id, {
+      tasks: updatedTasks,
       task_deadline_at: newDeadline,
     });
+    if (mutationSeqRef.current !== seq) return;
     clearSavedPause(s.id);
     notifiedKeyRef.current = null;
+    pausedSinceMsRef.current = null;
     setIsPaused(false);
     setPausedRemainingMs(null);
     setExpiredTask(null);
     setCompletionAlertTask(null);
-    setNow(Date.now());
+    setNow(nowMs);
+    sessionRef.current = updated;
     setSession(updated);
-  }, []);
+  }, [isPaused]);
 
   const dismissSession = useCallback(async () => {
     const s = sessionRef.current;
     if (!s) return;
 
+    ++mutationSeqRef.current;
     stopRepeatingCompletionChime();
     stopTitleFlash('focus-complete');
     stopTitleFlash('focus-halfway');
@@ -499,10 +699,12 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
     await updateFocusSession(s.id, { status: 'completed' });
     notifiedKeyRef.current = null;
     halfwayKeyRef.current = null;
+    pausedSinceMsRef.current = null;
     setIsPaused(false);
     setPausedRemainingMs(null);
     setExpiredTask(null);
     setCompletionAlertTask(null);
+    sessionRef.current = null;
     setSession(null);
   }, []);
 

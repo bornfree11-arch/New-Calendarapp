@@ -9,13 +9,11 @@ import {
   AppointmentTypeMapping,
   AppointmentType,
   AppointmentStatus,
-  RecurrenceRule,
   BookingService,
   MeetingType,
   APPOINTMENT_TYPES,
   APPOINTMENT_STATUSES,
   DURATIONS,
-  RECURRENCE_RULES,
 } from '@/types';
 import {
   formatDateISO,
@@ -26,8 +24,20 @@ import {
   isValidPhoneNumber,
   isValidEmail,
   isDummyPhoneNumber,
-  generateRecurringOccurrenceDates,
 } from '@/lib/dateUtils';
+import { RecurrenceCard } from '@/components/RecurrenceCard';
+import {
+  RecurrenceConfig,
+  createDefaultRecurrenceConfig,
+  computeDefaultEndDate,
+  generateRecurrenceDates,
+  getWeekdayForISO,
+  isValidISODate,
+  parseRecurrenceRule,
+  serializeRecurrenceRule,
+  resolveEffectiveEndDate,
+  isRecurringRule,
+} from '@/utils/recurrenceEngine';
 import { X, Save, AlertTriangle, Search, Loader2, MessageCircle, Users, BookUser, Globe, CalendarClock, Lock, Repeat, MapPin, Phone, Briefcase } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 
@@ -157,22 +167,80 @@ export function AppointmentForm({
   const [linkedCustomer, setLinkedCustomer] = useState<Customer | null>(null);
   const [companyConflictCustomer, setCompanyConflictCustomer] = useState<Customer | null>(null);
   const [isPersonal, setIsPersonal] = useState<boolean>(Boolean(appointment?.is_personal));
-  const isOriginallyRecurring = Boolean(appointment?.recurrence_group_id) || (appointment?.recurrence_rule && appointment.recurrence_rule !== 'none');
+  const isOriginallyRecurring = Boolean(
+    appointment && isRecurringRule(appointment.recurrence_rule, appointment.recurrence_group_id),
+  );
   const [updateScope, setUpdateScope] = useState<'single' | 'future'>('single');
-  const [recurrenceRule, setRecurrenceRule] = useState<RecurrenceRule>(() => {
-    const r = (appointment?.recurrence_rule || 'none').toLowerCase();
-    return r === 'weekly' || r === 'monthly' || r === 'yearly' ? r : 'none';
-  });
-  const [recurrenceEndDate, setRecurrenceEndDate] = useState<string>(() => appointment?.recurrence_end_date || '');
+  const [recurrenceEnabled, setRecurrenceEnabled] = useState<boolean>(() =>
+    Boolean(parseRecurrenceRule(appointment?.recurrence_rule, appointment?.recurrence_end_date, defaultDateISO)),
+  );
+  const [recurrenceConfig, setRecurrenceConfig] = useState<RecurrenceConfig>(() =>
+    parseRecurrenceRule(appointment?.recurrence_rule, appointment?.recurrence_end_date, defaultDateISO) ||
+    createDefaultRecurrenceConfig(defaultDateISO),
+  );
+  const [weekdaysCustomized, setWeekdaysCustomized] = useState<boolean>(() =>
+    Boolean(parseRecurrenceRule(appointment?.recurrence_rule)?.frequency === 'weekly'),
+  );
   const [nameSuggestions, setNameSuggestions] = useState<Customer[]>([]);
   const [showNameSuggestions, setShowNameSuggestions] = useState(false);
 
   const recurrencePreviewDates = useMemo(() => {
-    if (recurrenceRule === 'none' || !date) return [];
-    if (recurrenceEndDate && recurrenceEndDate < date) return [];
-    if (appointment && isOriginallyRecurring && recurrenceRule === appointment.recurrence_rule) return [];
-    return generateRecurringOccurrenceDates(date, recurrenceRule, recurrenceEndDate || null);
-  }, [appointment, isOriginallyRecurring, recurrenceRule, date, recurrenceEndDate]);
+    if (!recurrenceEnabled || !isValidISODate(date)) return [];
+    if (
+      recurrenceConfig.endMode === 'date' &&
+      isValidISODate(recurrenceConfig.endDate) &&
+      recurrenceConfig.endDate < date
+    ) {
+      return [];
+    }
+    return generateRecurrenceDates(recurrenceConfig, date);
+  }, [recurrenceEnabled, recurrenceConfig, date]);
+
+  function handleDateChange(nextDate: string) {
+    setDate(nextDate);
+    if (isValidISODate(nextDate)) {
+      setRecurrenceConfig((prev) => {
+        const nextWeekdays = weekdaysCustomized ? prev.weekdays : [getWeekdayForISO(nextDate)];
+        const nextEndDate =
+          prev.endMode === 'date' && (!isValidISODate(prev.endDate) || prev.endDate < nextDate)
+            ? computeDefaultEndDate(nextDate, prev.frequency)
+            : prev.endDate;
+        return {
+          ...prev,
+          weekdays: nextWeekdays,
+          endDate: nextEndDate,
+        };
+      });
+    }
+  }
+
+  function handleRecurrenceEnabledChange(nextEnabled: boolean) {
+    setRecurrenceEnabled(nextEnabled);
+    if (nextEnabled && isValidISODate(date)) {
+      setRecurrenceConfig((prev) => {
+        const nextWeekdays = weekdaysCustomized ? prev.weekdays : [getWeekdayForISO(date)];
+        const nextEndDate =
+          prev.endMode === 'date' && (!isValidISODate(prev.endDate) || prev.endDate < date)
+            ? computeDefaultEndDate(date, prev.frequency)
+            : prev.endDate;
+        return {
+          ...prev,
+          weekdays: nextWeekdays,
+          endDate: nextEndDate,
+        };
+      });
+    }
+  }
+
+  function handleRecurrenceConfigChange(next: RecurrenceConfig) {
+    if (
+      next.frequency === 'weekly' &&
+      JSON.stringify(next.weekdays) !== JSON.stringify(recurrenceConfig.weekdays)
+    ) {
+      setWeekdaysCustomized(true);
+    }
+    setRecurrenceConfig(next);
+  }
 
   function handleTogglePersonal(checked: boolean) {
     setIsPersonal(checked);
@@ -475,9 +543,19 @@ export function AppointmentForm({
         return;
       }
 
-      if (!appointment && recurrenceRule !== 'none' && recurrenceEndDate && recurrenceEndDate < date) {
-        setError('Repeat Until date must be on or after the appointment start date.');
-        return;
+      if (recurrenceEnabled) {
+        if (
+          recurrenceConfig.endMode === 'date' &&
+          isValidISODate(recurrenceConfig.endDate) &&
+          recurrenceConfig.endDate < date
+        ) {
+          setError('Repeat Until date must be on or after the appointment start date.');
+          return;
+        }
+        if (recurrencePreviewDates.length === 0) {
+          setError('No repeating dates match the selected range.');
+          return;
+        }
       }
 
       if (!isPersonal && !acknowledgedOverlaps && !conflictResolution) {
@@ -495,7 +573,7 @@ export function AppointmentForm({
           return;
         }
 
-        if (!appointment && recurrenceRule !== 'none' && recurrencePreviewDates.length > 1) {
+        if ((!appointment || !isOriginallyRecurring) && recurrenceEnabled && recurrencePreviewDates.length > 1) {
           try {
             const rangeAppts = await getAppointmentsByDateRange(
               recurrencePreviewDates[0],
@@ -505,6 +583,7 @@ export function AppointmentForm({
             const occDateSet = new Set(recurrencePreviewDates);
             const futureConflict = rangeAppts.find(
               a =>
+                a.id !== appointment?.id &&
                 occDateSet.has(a.appointment_date) &&
                 a.assigned_to === effectiveAssignedTo &&
                 isAppointmentBlockingSlot(a) &&
@@ -620,6 +699,13 @@ export function AppointmentForm({
       }
 
       const assignedComp = companies.find(c => c.id === companyId);
+      const serializedRecurrenceRule = recurrenceEnabled
+        ? serializeRecurrenceRule(recurrenceConfig)
+        : 'none';
+      const effectiveRecurrenceEndDate = recurrenceEnabled
+        ? resolveEffectiveEndDate(recurrenceConfig, recurrencePreviewDates)
+        : null;
+
       const savedAppt = await saveAppointment({
         ...(appointment?.id ? { id: appointment.id } : {}),
         appointment_date: date,
@@ -642,8 +728,8 @@ export function AppointmentForm({
         send_whatsapp: isPersonal ? false : sendWhatsapp,
         customer_id: isPersonal ? null : resolvedCustomerId,
         is_personal: isPersonal,
-        recurrence_rule: recurrenceRule,
-        recurrence_end_date: recurrenceRule !== 'none' ? (recurrenceEndDate || null) : null,
+        recurrence_rule: serializedRecurrenceRule,
+        recurrence_end_date: effectiveRecurrenceEndDate,
         updateScope: isOriginallyRecurring ? updateScope : undefined,
         created_by: appointment?.created_by || currentUser?.id || null,
       }, currentUser?.id || null);
@@ -866,7 +952,7 @@ export function AppointmentForm({
               <input
                 type="date"
                 value={date}
-                onChange={(e) => setDate(e.target.value)}
+                onChange={(e) => handleDateChange(e.target.value)}
                 required
                 className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
               />
@@ -931,67 +1017,15 @@ export function AppointmentForm({
             </span>
           </div>
 
-          <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/50 space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1 flex items-center gap-1.5">
-                  <Repeat className="w-3.5 h-3.5 text-teal-600" />
-                  Repeat
-                </label>
-                <select
-                  value={recurrenceRule}
-                  onChange={(e) => {
-                    const next = e.target.value as RecurrenceRule;
-                    setRecurrenceRule(next);
-                    if (next === 'none') {
-                      setRecurrenceEndDate('');
-                    }
-                  }}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
-                >
-                  {RECURRENCE_RULES.map(r => (
-                    <option key={r.value} value={r.value}>{r.label}</option>
-                  ))}
-                </select>
-              </div>
-
-              {recurrenceRule !== 'none' && (
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="block text-sm font-medium text-slate-700">
-                      Repeat Until <span className="text-xs font-normal text-slate-400">(optional, MM/DD/YYYY)</span>
-                    </label>
-                    {recurrenceEndDate && (
-                      <button
-                        type="button"
-                        onClick={() => setRecurrenceEndDate('')}
-                        className="text-xs text-teal-600 hover:text-teal-700 font-medium"
-                      >
-                        Clear
-                      </button>
-                    )}
-                  </div>
-                  <input
-                    type="date"
-                    value={recurrenceEndDate}
-                    min={date}
-                    onChange={(e) => setRecurrenceEndDate(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none text-sm"
-                  />
-                </div>
-              )}
-            </div>
-
-            {recurrenceRule !== 'none' && recurrencePreviewDates.length > 0 && !isOriginallyRecurring && (
-              <div className="inline-flex items-center gap-1.5 text-xs font-medium bg-teal-50 text-teal-800 border border-teal-200 rounded-lg px-3 py-1.5">
-                <Repeat className="w-3.5 h-3.5 text-teal-600 shrink-0" />
-                <span>
-                  Creates {recurrencePreviewDates.length} {recurrenceRule} occurrence{recurrencePreviewDates.length !== 1 ? 's' : ''} through{' '}
-                  {formatDateMMDDYYYY(recurrencePreviewDates[recurrencePreviewDates.length - 1])}
-                </span>
-              </div>
-            )}
-          </div>
+          <RecurrenceCard
+            enabled={recurrenceEnabled}
+            onEnabledChange={handleRecurrenceEnabledChange}
+            config={recurrenceConfig}
+            onChange={handleRecurrenceConfigChange}
+            startDate={date}
+            itemLabel="appointment"
+            disabled={isOriginallyRecurring && updateScope === 'single'}
+          />
 
           {isOriginallyRecurring && (
             <div className="border border-teal-200 bg-teal-50/50 rounded-xl p-4 space-y-2.5">
@@ -1020,9 +1054,14 @@ export function AppointmentForm({
                     onChange={() => setUpdateScope('future')}
                     className="text-teal-600 focus:ring-teal-500 w-4 h-4"
                   />
-                  <span className="font-medium">Update This & All Future Occurrences</span>
+                  <span className="font-medium">Update This &amp; All Future Occurrences</span>
                 </label>
               </div>
+              {updateScope === 'single' && (
+                <p className="text-[11px] text-slate-500">
+                  Select &ldquo;Update This &amp; All Future Occurrences&rdquo; to change the repeat schedule for future appointments.
+                </p>
+              )}
             </div>
           )}
 

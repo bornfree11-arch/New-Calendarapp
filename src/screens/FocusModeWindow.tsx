@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { getTasks, getTaskDetails, updateTask, updateSubtask } from '@/lib/store';
 import { Task, TaskActionCategory, Subtask, FocusSessionTask, FocusSession } from '@/types';
@@ -73,15 +73,48 @@ function formatCountdown(ms: number): string {
   return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
-function formatElapsed(startISO: string, endISO: string): string {
-  const startMs = new Date(startISO).getTime();
-  const endMs = new Date(endISO).getTime();
-  const totalMinutes = Math.max(0, Math.round((endMs - startMs) / 60_000));
-  const h = Math.floor(totalMinutes / 60);
-  const m = totalMinutes % 60;
-  if (h === 0) return `${m} min`;
-  if (m === 0) return `${h} hr`;
-  return `${h} hr ${m} min`;
+function formatSecondsDuration(totalSeconds: number): string {
+  const safe = Math.max(0, Math.round(totalSeconds));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  if (h > 0) {
+    if (m === 0 && s === 0) return `${h}h`;
+    if (s === 0) return `${h}h ${m}m`;
+    return `${h}h ${m}m ${s}s`;
+  }
+  if (m > 0) {
+    if (s === 0) return `${m}m`;
+    return `${m}m ${s}s`;
+  }
+  return `${s}s`;
+}
+
+function sortFocusTasks(tasks: DraftTask[]): DraftTask[] {
+  const activeTimed: DraftTask[] = [];
+  const activeZero: DraftTask[] = [];
+  const ignored: DraftTask[] = [];
+
+  for (const ft of tasks) {
+    if (ft.state === 'active') {
+      if (ft.hours * 60 + ft.minutes > 0) {
+        activeTimed.push(ft);
+      } else {
+        activeZero.push(ft);
+      }
+    } else {
+      ignored.push(ft);
+    }
+  }
+
+  activeTimed.sort((a, b) => (a.hours * 60 + a.minutes) - (b.hours * 60 + b.minutes));
+  return [...activeTimed, ...activeZero, ...ignored];
+}
+
+function groupActiveAboveIgnored(tasks: DraftTask[]): DraftTask[] {
+  const active = tasks.filter(ft => ft.state === 'active');
+  const ignored = tasks.filter(ft => ft.state === 'ignored');
+  return [...active, ...ignored];
 }
 
 function toDraftRow(task: Task): DraftTask {
@@ -148,6 +181,22 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const dragClientYRef = useRef<number | null>(null);
   const autoScrollRafRef = useRef<number | null>(null);
+  const pendingFocusRef = useRef<{ taskId: string; field: 'hours' | 'minutes' } | null>(null);
+
+  useLayoutEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending) return;
+    pendingFocusRef.current = null;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const inputs = Array.from(container.querySelectorAll<HTMLInputElement>('input[data-focus-task-id]'));
+    const target = inputs.find(
+      el => el.dataset.focusTaskId === pending.taskId && el.dataset.focusField === pending.field,
+    );
+    if (target && document.activeElement !== target) {
+      target.focus();
+    }
+  }, [focusTasks]);
 
   const EDGE_ZONE = 60; // pixels from top/bottom edge where auto-scroll activates
   const MAX_SCROLL_SPEED = 14; // pixels per frame at the very edge
@@ -285,33 +334,70 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
     return activeTasks.every(ft => (ft.hours * 60 + ft.minutes) > 0);
   }, [activeTasks]);
 
-  function updateHours(index: number, raw: string) {
+  function activateTask(taskId: string, field?: 'hours' | 'minutes') {
+    if (isLocked) return;
+    setFocusTasks(prev => {
+      const target = prev.find(ft => ft.taskId === taskId);
+      if (!target || target.state === 'active') return prev;
+      if (field) {
+        pendingFocusRef.current = { taskId, field };
+      }
+      const next = prev.map(ft =>
+        ft.taskId === taskId ? { ...ft, state: 'active' as FocusState } : ft,
+      );
+      return sortFocusTasks(next);
+    });
+  }
+
+  function updateHours(taskId: string, raw: string) {
     if (isLocked) return;
     const val = Math.max(0, Math.min(23, parseInt(raw) || 0));
-    setFocusTasks(prev => prev.map((ft, i) => {
-      if (i !== index) return ft;
-      const nextHours = val;
-      const hasTime = (nextHours * 60 + ft.minutes) > 0;
-      return { ...ft, hours: nextHours, state: hasTime ? 'active' : ft.state };
-    }));
+    pendingFocusRef.current = { taskId, field: 'hours' };
+    setFocusTasks(prev => {
+      const next = prev.map(ft =>
+        ft.taskId === taskId ? { ...ft, hours: val, state: 'active' as FocusState } : ft,
+      );
+      return sortFocusTasks(next);
+    });
   }
 
-  function updateMinutes(index: number, raw: string) {
+  function updateMinutes(taskId: string, raw: string) {
     if (isLocked) return;
     const val = Math.max(0, Math.min(59, parseInt(raw) || 0));
-    setFocusTasks(prev => prev.map((ft, i) => {
-      if (i !== index) return ft;
-      const nextMinutes = val;
-      const hasTime = (ft.hours * 60 + nextMinutes) > 0;
-      return { ...ft, minutes: nextMinutes, state: hasTime ? 'active' : ft.state };
-    }));
+    pendingFocusRef.current = { taskId, field: 'minutes' };
+    setFocusTasks(prev => {
+      const next = prev.map(ft =>
+        ft.taskId === taskId ? { ...ft, minutes: val, state: 'active' as FocusState } : ft,
+      );
+      return sortFocusTasks(next);
+    });
   }
 
-  function toggleIgnore(index: number) {
+  function applyPreset(taskId: string, presetMinutes: number) {
     if (isLocked) return;
-    setFocusTasks(prev => prev.map((ft, i) =>
-      i === index ? { ...ft, state: ft.state === 'active' ? 'ignored' : 'active' } : ft
-    ));
+    const hours = Math.floor(presetMinutes / 60);
+    const minutes = presetMinutes % 60;
+    setFocusTasks(prev => {
+      const next = prev.map(ft =>
+        ft.taskId === taskId ? { ...ft, hours, minutes, state: 'active' as FocusState } : ft,
+      );
+      return sortFocusTasks(next);
+    });
+  }
+
+  function toggleIgnore(taskId: string) {
+    if (isLocked) return;
+    setFocusTasks(prev => {
+      const target = prev.find(ft => ft.taskId === taskId);
+      if (!target) return prev;
+      const activating = target.state === 'ignored';
+      const next = prev.map(ft =>
+        ft.taskId === taskId
+          ? { ...ft, state: (activating ? 'active' : 'ignored') as FocusState }
+          : ft,
+      );
+      return activating ? sortFocusTasks(next) : groupActiveAboveIgnored(next);
+    });
   }
 
   function handleDragStart(index: number) {
@@ -513,7 +599,7 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
                   </span>
                   <div className="flex items-center gap-2">
                     <button
-                      onClick={() => setFocusTasks(prev => prev.map(ft => ({ ...ft, state: 'active' })))}
+                      onClick={() => setFocusTasks(prev => sortFocusTasks(prev.map(ft => ({ ...ft, state: 'active' }))))}
                       className="text-xs font-medium text-teal-600 hover:text-teal-700 transition"
                     >
                       Activate All
@@ -541,8 +627,10 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
                     onDragLeave={handleDragLeave}
                     onDrop={handleDrop}
                     onDragEnd={handleDragEnd}
+                    onActivateTask={activateTask}
                     onHoursChange={updateHours}
                     onMinutesChange={updateMinutes}
+                    onPresetSelect={applyPreset}
                     onToggleIgnore={toggleIgnore}
                   />
                 ))}
@@ -659,6 +747,7 @@ function ActiveSessionView({ session, hook, onClose }: { session: FocusSession; 
       await hook.advanceToNextTask('completed');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to complete task.');
+    } finally {
       setActionLoading(false);
     }
   }
@@ -671,6 +760,7 @@ function ActiveSessionView({ session, hook, onClose }: { session: FocusSession; 
       await hook.advanceToNextTask('skipped');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to skip task.');
+    } finally {
       setActionLoading(false);
     }
   }
@@ -695,6 +785,19 @@ function ActiveSessionView({ session, hook, onClose }: { session: FocusSession; 
       setSubtasks(prev => prev.map(s => s.id === subtask.id ? updated : s));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update subtask.');
+    }
+  }
+
+  async function handlePause() {
+    setActionLoading(true);
+    setError('');
+    try {
+      unlockAudio();
+      await hook.pauseSession();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to pause timer.');
+    } finally {
+      setActionLoading(false);
     }
   }
 
@@ -893,14 +996,11 @@ function ActiveSessionView({ session, hook, onClose }: { session: FocusSession; 
                     </button>
                   ) : (
                     <button
-                      onClick={() => {
-                        unlockAudio();
-                        hook.pauseSession();
-                      }}
+                      onClick={handlePause}
                       disabled={actionLoading}
                       className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-white/15 text-white hover:bg-white/25 border border-white/25 rounded-lg transition disabled:opacity-50"
                     >
-                      <Pause className="w-3.5 h-3.5" />
+                      {actionLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Pause className="w-3.5 h-3.5" />}
                       Pause
                     </button>
                   )}
@@ -1092,6 +1192,17 @@ function SessionSummaryView({ session, hook, onClose }: { session: FocusSession;
   const completedIds = new Set(session.completed_task_ids);
   const skippedIds = new Set(session.skipped_task_ids);
 
+  const hasTrackedTiming = session.tasks.some(
+    t => typeof t.activeSeconds === 'number' || typeof t.pausedSeconds === 'number',
+  );
+  const totalActiveSeconds = hasTrackedTiming
+    ? session.tasks.reduce((sum, t) => sum + (t.activeSeconds ?? 0), 0)
+    : Math.max(0, Math.round((new Date(session.updated_at).getTime() - new Date(session.created_at).getTime()) / 1000));
+  const totalPausedSeconds = hasTrackedTiming
+    ? session.tasks.reduce((sum, t) => sum + (t.pausedSeconds ?? 0), 0)
+    : 0;
+  const totalSessionSeconds = totalActiveSeconds + totalPausedSeconds;
+
   return (
     <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" onClick={onClose}>
       <div
@@ -1122,11 +1233,34 @@ function SessionSummaryView({ session, hook, onClose }: { session: FocusSession;
             <p className="text-teal-200 text-sm mt-1">
               {session.completed_task_ids.length} completed · {session.skipped_task_ids.length} skipped
             </p>
-            <div className="mt-3 inline-flex items-center gap-2 bg-white/15 rounded-full px-4 py-1.5">
-              <Clock className="w-4 h-4 text-teal-100" />
-              <span className="text-white text-sm font-medium">
-                Total Session Time: {formatElapsed(session.created_at, session.updated_at)}
-              </span>
+            <div className="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-2 text-left">
+              <div className="bg-white/15 rounded-xl px-3.5 py-2.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-teal-100">
+                  <Play className="w-3.5 h-3.5 shrink-0" />
+                  Active Work Time
+                </div>
+                <div className="text-white text-base font-bold mt-0.5">
+                  {formatSecondsDuration(totalActiveSeconds)}
+                </div>
+              </div>
+              <div className="bg-white/15 rounded-xl px-3.5 py-2.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-amber-100">
+                  <Pause className="w-3.5 h-3.5 shrink-0" />
+                  Paused / Idle Time
+                </div>
+                <div className="text-white text-base font-bold mt-0.5">
+                  {formatSecondsDuration(totalPausedSeconds)}
+                </div>
+              </div>
+              <div className="bg-white/20 border border-white/15 rounded-xl px-3.5 py-2.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-teal-100">
+                  <Clock className="w-3.5 h-3.5 shrink-0" />
+                  Total Session Time
+                </div>
+                <div className="text-white text-base font-bold mt-0.5">
+                  {formatSecondsDuration(totalSessionSeconds)}
+                </div>
+              </div>
             </div>
           </div>
 
@@ -1134,6 +1268,8 @@ function SessionSummaryView({ session, hook, onClose }: { session: FocusSession;
             {session.tasks.map((task, i) => {
               const isCompleted = completedIds.has(task.taskId);
               const isSkipped = skippedIds.has(task.taskId);
+              const taskActiveSeconds = task.activeSeconds ?? 0;
+              const taskPausedSeconds = task.pausedSeconds ?? 0;
               return (
                 <div
                   key={task.taskId}
@@ -1152,8 +1288,16 @@ function SessionSummaryView({ session, hook, onClose }: { session: FocusSession;
                     <span className={`text-sm font-medium ${isSkipped ? 'text-slate-400 line-through' : 'text-slate-800'}`}>
                       {i + 1}. {task.title}
                     </span>
-                    <div className="text-xs text-slate-400 mt-0.5">
-                      Estimate: {formatDuration(task.hours * 60 + task.minutes)}
+                    <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-xs text-slate-400 mt-0.5">
+                      <span>Estimate: {formatDuration(task.hours * 60 + task.minutes)}</span>
+                      <span>·</span>
+                      <span className="text-teal-700 font-medium">
+                        Active: {formatSecondsDuration(taskActiveSeconds)}
+                      </span>
+                      <span>·</span>
+                      <span className={taskPausedSeconds > 0 ? 'text-amber-600 font-medium' : 'text-slate-400'}>
+                        Paused: {formatSecondsDuration(taskPausedSeconds)}
+                      </span>
                     </div>
                   </div>
                   <span className={`text-xs px-2 py-0.5 rounded-full shrink-0 ${
@@ -1180,8 +1324,14 @@ function SessionSummaryView({ session, hook, onClose }: { session: FocusSession;
 }
 
 // ---------------------------------------------------------------------------
-// Task Row (Phase 1 — unchanged)
+// Task Row (Preparation View)
 // ---------------------------------------------------------------------------
+
+const DURATION_PRESETS = [
+  { label: '15m', minutes: 15 },
+  { label: '30m', minutes: 30 },
+  { label: '1h', minutes: 60 },
+];
 
 interface TaskDragRowProps {
   focusTask: DraftTask;
@@ -1193,13 +1343,15 @@ interface TaskDragRowProps {
   onDragLeave: () => void;
   onDrop: (e: React.DragEvent, index: number) => void;
   onDragEnd: () => void;
-  onHoursChange: (index: number, value: string) => void;
-  onMinutesChange: (index: number, value: string) => void;
-  onToggleIgnore: (index: number) => void;
+  onActivateTask: (taskId: string, field?: 'hours' | 'minutes') => void;
+  onHoursChange: (taskId: string, value: string) => void;
+  onMinutesChange: (taskId: string, value: string) => void;
+  onPresetSelect: (taskId: string, presetMinutes: number) => void;
+  onToggleIgnore: (taskId: string) => void;
 }
 
 function TaskDragRow({
-  focusTask: { title, actionCategory, dueDate, status, hours, minutes, state },
+  focusTask: { taskId, title, actionCategory, dueDate, status, hours, minutes, state },
   index,
   isDragOver,
   isLocked,
@@ -1208,13 +1360,17 @@ function TaskDragRow({
   onDragLeave,
   onDrop,
   onDragEnd,
+  onActivateTask,
   onHoursChange,
   onMinutesChange,
+  onPresetSelect,
   onToggleIgnore,
 }: TaskDragRowProps) {
   const todayStr = formatDateISO(new Date());
   const isOverdue = dueDate < todayStr;
   const isIgnored = state === 'ignored';
+  const totalTaskMinutes = hours * 60 + minutes;
+  const isMissingDuration = !isIgnored && !isLocked && totalTaskMinutes === 0;
 
   return (
     <div
@@ -1229,10 +1385,12 @@ function TaskDragRow({
           ? 'border-teal-400 border-2 shadow-md -translate-y-0.5'
           : isIgnored
             ? 'border-slate-200 bg-slate-100/60'
-            : 'border-slate-200 bg-white'
+            : isMissingDuration
+              ? 'border-amber-300 bg-amber-50/40'
+              : 'border-slate-200 bg-white'
       } ${isLocked ? 'cursor-default' : ''}`}
     >
-      <div className={`flex items-start gap-2 ${isIgnored ? 'opacity-50' : ''}`}>
+      <div className={`flex items-start gap-2 ${isIgnored ? 'opacity-60' : ''}`}>
         {!isLocked && (
           <div className="flex items-center pt-1 cursor-grab active:cursor-grabbing text-slate-300 hover:text-slate-500 transition shrink-0">
             <GripVertical className="w-5 h-5" />
@@ -1258,7 +1416,7 @@ function TaskDragRow({
             </span>
           </div>
 
-          <div className="flex items-center gap-2 mt-2">
+          <div className="flex items-center flex-wrap gap-2 mt-2">
             <label className="text-xs text-slate-500 font-medium">Estimate:</label>
             <div className="flex items-center gap-1">
               <input
@@ -1266,10 +1424,20 @@ function TaskDragRow({
                 min={0}
                 max={23}
                 value={hours || ''}
-                onChange={(e) => onHoursChange(index, e.target.value)}
+                data-focus-task-id={taskId}
+                data-focus-field="hours"
+                onFocus={() => onActivateTask(taskId, 'hours')}
+                onClick={() => onActivateTask(taskId, 'hours')}
+                onChange={(e) => onHoursChange(taskId, e.target.value)}
                 placeholder="0"
-                disabled={isLocked || isIgnored}
-                className="w-12 px-2 py-1 text-sm border border-slate-300 rounded-lg text-center focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none transition disabled:bg-slate-100 disabled:text-slate-400"
+                disabled={isLocked}
+                className={`w-12 px-2 py-1 text-sm border rounded-lg text-center focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none transition disabled:bg-slate-100 disabled:text-slate-400 ${
+                  isMissingDuration
+                    ? 'border-amber-400 bg-white'
+                    : isIgnored
+                      ? 'border-slate-300 bg-white/80 text-slate-600'
+                      : 'border-slate-300 bg-white'
+                }`}
               />
               <span className="text-xs text-slate-500">h</span>
               <input
@@ -1277,19 +1445,58 @@ function TaskDragRow({
                 min={0}
                 max={59}
                 value={minutes || ''}
-                onChange={(e) => onMinutesChange(index, e.target.value)}
+                data-focus-task-id={taskId}
+                data-focus-field="minutes"
+                onFocus={() => onActivateTask(taskId, 'minutes')}
+                onClick={() => onActivateTask(taskId, 'minutes')}
+                onChange={(e) => onMinutesChange(taskId, e.target.value)}
                 placeholder="0"
-                disabled={isLocked || isIgnored}
-                className="w-12 px-2 py-1 text-sm border border-slate-300 rounded-lg text-center focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none transition disabled:bg-slate-100 disabled:text-slate-400"
+                disabled={isLocked}
+                className={`w-12 px-2 py-1 text-sm border rounded-lg text-center focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none transition disabled:bg-slate-100 disabled:text-slate-400 ${
+                  isMissingDuration
+                    ? 'border-amber-400 bg-white'
+                    : isIgnored
+                      ? 'border-slate-300 bg-white/80 text-slate-600'
+                      : 'border-slate-300 bg-white'
+                }`}
               />
               <span className="text-xs text-slate-500">m</span>
             </div>
+
+            {!isLocked && (
+              <div className="flex items-center gap-1">
+                {DURATION_PRESETS.map(preset => {
+                  const isSelected = !isIgnored && totalTaskMinutes === preset.minutes;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => onPresetSelect(taskId, preset.minutes)}
+                      className={`px-2 py-0.5 text-xs font-medium rounded-md border transition ${
+                        isSelected
+                          ? 'bg-teal-50 border-teal-300 text-teal-700'
+                          : 'bg-white border-slate-200 text-slate-500 hover:border-teal-300 hover:text-teal-700'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {isMissingDuration && (
+              <span className="text-xs font-medium text-amber-600 flex items-center gap-1">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                Set time
+              </span>
+            )}
           </div>
         </div>
 
         {!isLocked && (
           <button
-            onClick={() => onToggleIgnore(index)}
+            onClick={() => onToggleIgnore(taskId)}
             className={`p-1.5 rounded-lg transition shrink-0 ${
               isIgnored
                 ? 'text-teal-600 hover:bg-teal-50'

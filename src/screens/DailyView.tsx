@@ -14,6 +14,7 @@ import {
 } from '@/lib/dateUtils';
 import { SpiralSpine } from '@/components/PlannerBinder';
 import { CATEGORY_COLORS, STATUS_COLORS } from '@/components/TaskDetailsModal';
+import { isRecurringRule } from '@/utils/recurrenceEngine';
 import { syncBirthdayTasksForDate, resolveDefaultAdminUserId } from '@/utils/birthdayTaskSync';
 import {
   BirthdayLanguage,
@@ -530,6 +531,8 @@ function TaskPanelItem({ task, overdue, resolvedBirthdayContext, onTaskClick }: 
   const titleColor = overdue ? 'text-red-600' : 'text-slate-800';
   const dateColor = overdue ? 'text-red-500 font-medium' : 'text-slate-400';
   const dueDateLabel = task.due_date ? formatDateMMDDYYYY(task.due_date) : '';
+  const isRepeating = isRecurringRule(task.recurrence_rule, task.recurrence_group_id);
+  const repeatLabel = formatRecurrenceLabel(task.recurrence_rule);
   const birthdayTask = isBirthdayTask(task);
 
   const parsedBirthday = useMemo(
@@ -558,9 +561,20 @@ function TaskPanelItem({ task, overdue, resolvedBirthdayContext, onTaskClick }: 
           'bg-slate-300'
         }`} />
         <div className="flex-1 min-w-0">
-          <span className={`text-xs font-medium block truncate ${titleColor}`}>
-            {task.title}
-          </span>
+          <div className="flex items-center gap-1 min-w-0">
+            <span className={`text-xs font-medium truncate ${titleColor}`}>
+              {task.title}
+            </span>
+            {isRepeating && (
+              <span
+                title={repeatLabel ? `Repeats ${repeatLabel}` : 'Repeating task'}
+                aria-label="Repeating task"
+                className="text-xs leading-none font-semibold text-teal-600 shrink-0"
+              >
+                ↻
+              </span>
+            )}
+          </div>
           <div className="flex items-center gap-1 mt-0.5 flex-wrap">
             <span className={`text-[10px] px-1 py-0.5 rounded ${CATEGORY_COLORS[task.action_category]}`}>
               {task.action_category}
@@ -623,9 +637,20 @@ function TaskPanelItem({ task, overdue, resolvedBirthdayContext, onTaskClick }: 
           'bg-amber-400'
         }`} />
         <div className="flex-1 min-w-0">
-          <span className={`text-xs font-medium block truncate ${titleColor}`}>
-            {task.title}
-          </span>
+          <div className="flex items-center gap-1 min-w-0">
+            <span className={`text-xs font-medium truncate ${titleColor}`}>
+              {task.title}
+            </span>
+            {isRepeating && (
+              <span
+                title={repeatLabel ? `Repeats ${repeatLabel}` : 'Repeating task'}
+                aria-label="Repeating task"
+                className="text-xs leading-none font-semibold text-teal-600 shrink-0"
+              >
+                ↻
+              </span>
+            )}
+          </div>
           <div className="flex items-center gap-1 mt-0.5 flex-wrap">
             <span className={`text-[10px] px-1 py-0.5 rounded ${CATEGORY_COLORS[task.action_category]}`}>
               {task.action_category}

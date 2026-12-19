@@ -42,7 +42,7 @@ export interface AppointmentTypeMapping {
 export type AppointmentType = 'Tax/Accounting' | 'ACA' | 'Medicare' | 'Life' | 'Other';
 export type AppointmentStatus = 'Scheduled' | 'Completed' | 'No-Show' | 'Rescheduled' | 'Cancelled' | 'No-show';
 export type DurationMinutes = number;
-export type RecurrenceRule = 'none' | 'weekly' | 'monthly' | 'yearly';
+export type RecurrenceRule = 'none' | 'daily' | 'weekly' | 'monthly' | 'yearly';
 export type ServiceAllowedFormat = 'in_person' | 'phone' | 'both';
 export type MeetingType = 'in_person' | 'phone';
 export type BookingSource = 'internal' | 'public_web';
@@ -73,6 +73,7 @@ export interface BookingAvailability {
 
 export const RECURRENCE_RULES: { value: RecurrenceRule; label: string }[] = [
   { value: 'none', label: 'Does not repeat' },
+  { value: 'daily', label: 'Daily' },
   { value: 'weekly', label: 'Weekly' },
   { value: 'monthly', label: 'Monthly' },
   { value: 'yearly', label: 'Yearly' },
@@ -292,6 +293,9 @@ export interface Task {
   notes: string;
   due_date: string | null;
   status: TaskStatus;
+  recurrence_rule?: string | null;
+  recurrence_group_id?: string | null;
+  recurrence_end_date?: string | null;
   created_at: string;
   updated_at: string;
   completed_at: string | null;
@@ -339,6 +343,10 @@ export interface FocusSessionTask {
   status: string;
   hours: number;
   minutes: number;
+  activeSeconds?: number;
+  pausedSeconds?: number;
+  pausedSinceMs?: number | null;
+  lastResumedAtMs?: number | null;
 }
 
 export interface FocusSession {

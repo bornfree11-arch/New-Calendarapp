@@ -3,6 +3,7 @@ import { getTasks } from '@/lib/store';
 import { Task } from '@/types';
 import { CATEGORY_COLORS, STATUS_COLORS } from '@/components/TaskDetailsModal';
 import { formatDateMedium, parseDateISO } from '@/lib/dateUtils';
+import { isRecurringRule, formatCompactRecurrenceLabel } from '@/utils/recurrenceEngine';
 import { ListTodo, Loader2, Plus, Lock } from 'lucide-react';
 
 interface CompactTaskListProps {
@@ -86,6 +87,8 @@ export function CompactTaskList({ onOpenTask, onOpenTasksScreen, onNewTask, data
           {visible.map(task => {
             const overdue = task.due_date && task.status !== 'Completed' && task.status !== 'Cancelled' &&
               new Date(task.due_date) < new Date(new Date().toDateString());
+            const repeating = isRecurringRule(task.recurrence_rule, task.recurrence_group_id);
+            const recLabel = formatCompactRecurrenceLabel(task.recurrence_rule);
             return (
               <button
                 key={task.id}
@@ -101,6 +104,15 @@ export function CompactTaskList({ onOpenTask, onOpenTasksScreen, onNewTask, data
                 <span className={`text-sm truncate flex-1 ${task.status === 'Completed' ? 'text-slate-400 line-through' : 'text-slate-700'}`}>
                   {task.title}
                 </span>
+                {repeating && (
+                  <span
+                    title={recLabel ? `Repeats ${recLabel}` : 'Repeating task'}
+                    aria-label="Repeating task"
+                    className="text-xs leading-none font-semibold text-teal-600 shrink-0"
+                  >
+                    ↻
+                  </span>
+                )}
                 <span className={`text-[10px] px-1.5 py-0.5 rounded-full shrink-0 ${CATEGORY_COLORS[task.action_category]}`}>
                   {task.action_category}
                 </span>

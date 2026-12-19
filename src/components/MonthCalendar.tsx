@@ -10,6 +10,7 @@ import {
   isToday,
   formatDateISO,
 } from '@/lib/dateUtils';
+import { isRecurringRule, formatCompactRecurrenceLabel } from '@/utils/recurrenceEngine';
 
 interface MonthCalendarProps {
   year: number;
@@ -156,20 +157,26 @@ export function MonthCalendar({
               )}
               {!compact && hasTasks && (
                 <div className="flex flex-wrap gap-0.5 mt-0.5 mb-1 justify-center max-w-full overflow-hidden">
-                  {dayTasks.slice(0, 3).map((task) => (
-                    <button
-                      key={task.id}
-                      onClick={(e) => { e.stopPropagation(); onTaskClick?.(task.id); }}
-                      className={`text-[8px] px-1 rounded truncate max-w-[50px] ${
-                        task.status === 'Completed'
-                          ? (selected ? 'bg-white/30 text-white/70' : 'bg-green-50 text-green-600')
-                          : (selected ? 'bg-white/20 text-white/90' : 'bg-amber-50 text-amber-700')
-                      }`}
-                      title={task.title}
-                    >
-                      {task.title}
-                    </button>
-                  ))}
+                  {dayTasks.slice(0, 3).map((task) => {
+                    const repeating = isRecurringRule(task.recurrence_rule, task.recurrence_group_id);
+                    const recLabel = formatCompactRecurrenceLabel(task.recurrence_rule);
+                    return (
+                      <button
+                        key={task.id}
+                        type="button"
+                        onClick={(e) => { e.stopPropagation(); onTaskClick?.(task.id); }}
+                        className={`text-[8px] px-1 rounded truncate max-w-[54px] inline-flex items-center gap-0.5 ${
+                          task.status === 'Completed'
+                            ? (selected ? 'bg-white/30 text-white/70' : 'bg-green-50 text-green-600')
+                            : (selected ? 'bg-white/20 text-white/90' : 'bg-amber-50 text-amber-700')
+                        }`}
+                        title={repeating ? `${task.title} (↻ ${recLabel || 'Repeating'})` : task.title}
+                      >
+                        {repeating && <span aria-hidden="true" className="shrink-0">↻</span>}
+                        <span className="truncate">{task.title}</span>
+                      </button>
+                    );
+                  })}
                   {dayTasks.length > 3 && (
                     <span className={`text-[8px] ${selected ? 'text-white' : 'text-slate-400'}`}>
                       +{dayTasks.length - 3}

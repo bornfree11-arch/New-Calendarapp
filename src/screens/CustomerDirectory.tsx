@@ -16,6 +16,7 @@ import {
   detectHeaderMapping,
   buildCsvImportPreview,
   batchImportCustomers,
+  normalizeCustomerFullName,
 } from '@/lib/store';
 import { useAuth } from '@/context/AuthContext';
 import { Customer, Company, Profile, CustomerRole, CUSTOMER_ROLES, Appointment } from '@/types';
@@ -906,7 +907,7 @@ function CustomerForm({ customer, selectedCompanyId, companies, profiles, onClos
     try {
       await saveCustomer({
         ...(customer?.id ? { id: customer.id } : {}),
-        full_name: fullName.trim(),
+        full_name: normalizeCustomerFullName(fullName),
         phone: phone || '',
         email: email || '',
         notes: notes,

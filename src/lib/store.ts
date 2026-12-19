@@ -1,6 +1,13 @@
 import { supabase } from '@/lib/supabase';
 import { Appointment, AppointmentStatus, Profile, Company, AppointmentTypeMapping, CompanySnapshot, Task, Subtask, TaskStatusHistoryEntry, TaskActionCategory, TaskStatus, ReminderAttempt, DeliveryAlert, DeliveryFailureWithDetails, FocusSession, FocusSessionTask, Customer, CustomerRole, CUSTOMER_ROLES, SentEmailRecord, BookingService, BookingAvailability, ServiceAllowedFormat } from '@/types';
-import { isDummyPhoneNumber, formatPhoneNumber, isValidEmail, generateRecurringOccurrenceDates, normalizeTimeToHHmm } from '@/lib/dateUtils';
+import { isDummyPhoneNumber, formatPhoneNumber, isValidEmail, normalizeTimeToHHmm } from '@/lib/dateUtils';
+import {
+  RecurrenceConfig,
+  generateRecurrenceDates,
+  parseRecurrenceRule,
+  serializeRecurrenceRule,
+  resolveEffectiveEndDate,
+} from '@/utils/recurrenceEngine';
 
 export interface AuditEntry {
   id: string;
@@ -463,16 +470,25 @@ export async function saveAppointment(appt: Partial<Appointment> & { id?: string
       }
     }
 
-    const wasRecurring = Boolean(existing?.recurrence_group_id) && (existing?.recurrence_rule || 'none').toLowerCase() !== 'none';
-    const newRule = (payload.recurrence_rule as string || 'none').toLowerCase();
-    const isNowRecurring = newRule !== 'none';
+    const wasRecurring = Boolean(existing?.recurrence_group_id) && Boolean(parseRecurrenceRule(existing?.recurrence_rule));
+    const effectiveStartDate = (payload.appointment_date as string | undefined) || existing?.appointment_date || '';
+    const parsedNewRule = parseRecurrenceRule(
+      payload.recurrence_rule as string | null | undefined,
+      appt.recurrence_end_date ?? null,
+      effectiveStartDate || null,
+    );
+    const isNowRecurring = parsedNewRule !== null;
+    const serializedNewRule = parsedNewRule ? serializeRecurrenceRule(parsedNewRule) : 'none';
 
     // Case A: Converting a One-Time Appointment into a Recurring Series
-    if (existing && !wasRecurring && isNowRecurring) {
+    if (existing && !wasRecurring && isNowRecurring && parsedNewRule) {
       const recurrenceGroupId = crypto.randomUUID();
+      const occDates = generateRecurrenceDates(parsedNewRule, effectiveStartDate);
+      const effectiveEndDate = resolveEffectiveEndDate(parsedNewRule, occDates) || appt.recurrence_end_date || null;
+
       payload.recurrence_group_id = recurrenceGroupId;
-      payload.recurrence_rule = newRule;
-      payload.recurrence_end_date = appt.recurrence_end_date || null;
+      payload.recurrence_rule = serializedNewRule;
+      payload.recurrence_end_date = effectiveEndDate;
 
       const { data, error } = await supabase
         .from('appointments')
@@ -483,30 +499,28 @@ export async function saveAppointment(appt: Partial<Appointment> & { id?: string
       if (error) throw new Error(formatSupabaseError(error, 'Failed to update appointment.'));
       if (!data) throw new Error('Update blocked by database permissions.');
 
-      const occDates = generateRecurringOccurrenceDates(
-        data.appointment_date,
-        newRule,
-        appt.recurrence_end_date || null,
-      );
-      const futureDates = occDates.slice(1);
+      const futureDates = occDates.filter((d) => d > data.appointment_date);
       if (futureDates.length > 0) {
         const futureRows = futureDates.map((occDate) => ({
           ...payload,
           appointment_date: occDate,
           recurrence_group_id: recurrenceGroupId,
-          recurrence_rule: newRule,
-          recurrence_end_date: appt.recurrence_end_date || null,
+          recurrence_rule: serializedNewRule,
+          recurrence_end_date: effectiveEndDate,
           is_personal: Boolean(appt.is_personal),
           created_by: existing.created_by ?? actorId,
           last_modified_by: actorId,
           created_at: nowIso,
           updated_at: nowIso,
         }));
-        await supabase.from('appointments').insert(futureRows);
+        const { error: futureInsertErr } = await supabase.from('appointments').insert(futureRows);
+        if (futureInsertErr) {
+          throw new Error(formatSupabaseError(futureInsertErr, 'Updated appointment, but failed to generate future occurrences.'));
+        }
       }
 
       const normalized = normalizeAppointment(data);
-      await logAudit('UPDATE', 'appointments', `Converted appointment for "${normalized.client_name}" into recurring series (${newRule})`, existing as unknown as Record<string, unknown>, normalized as unknown as Record<string, unknown>, actorId);
+      await logAudit('UPDATE', 'appointments', `Converted appointment for "${normalized.client_name}" into recurring series (${serializedNewRule})`, existing as unknown as Record<string, unknown>, normalized as unknown as Record<string, unknown>, actorId);
       return normalized;
     }
 
@@ -519,15 +533,63 @@ export async function saveAppointment(appt: Partial<Appointment> & { id?: string
       if (groupErr) throw new Error(formatSupabaseError(groupErr, 'Failed to load recurring series.'));
 
       const targets = ((groupRows || []) as Appointment[]).filter((row) => isSameOrFutureOccurrence(row, existing));
+      const strictlyFutureIds = targets.filter((r) => r.id !== existing.id).map((r) => r.id);
       const targetIds = targets.map((r) => r.id);
 
-      if (targetIds.length > 0) {
+      const existingParsed = parseRecurrenceRule(existing.recurrence_rule, existing.recurrence_end_date, existing.appointment_date);
+      const existingSerialized = existingParsed ? serializeRecurrenceRule(existingParsed) : 'none';
+      const ruleChanged =
+        serializedNewRule !== existingSerialized ||
+        (appt.recurrence_end_date || null) !== (existing.recurrence_end_date || null);
+
+      if (ruleChanged && !isNowRecurring) {
+        // User turned off repeat for this and future occurrences
+        if (strictlyFutureIds.length > 0) {
+          const { error: delErr } = await supabase.from('appointments').delete().in('id', strictlyFutureIds);
+          if (delErr) throw new Error(formatSupabaseError(delErr, 'Failed to remove future recurring appointments.'));
+        }
+        payload.recurrence_rule = 'none';
+        payload.recurrence_group_id = null;
+        payload.recurrence_end_date = null;
+      } else if (ruleChanged && parsedNewRule) {
+        // User changed the recurrence pattern for this and future occurrences — regenerate future dates
+        if (strictlyFutureIds.length > 0) {
+          const { error: delErr } = await supabase.from('appointments').delete().in('id', strictlyFutureIds);
+          if (delErr) throw new Error(formatSupabaseError(delErr, 'Failed to regenerate future recurring appointments.'));
+        }
+        const occDates = generateRecurrenceDates(parsedNewRule, effectiveStartDate);
+        const effectiveEndDate = resolveEffectiveEndDate(parsedNewRule, occDates) || appt.recurrence_end_date || null;
+        payload.recurrence_rule = serializedNewRule;
+        payload.recurrence_group_id = existing.recurrence_group_id;
+        payload.recurrence_end_date = effectiveEndDate;
+
+        const futureDates = occDates.filter((d) => d > effectiveStartDate);
+        if (futureDates.length > 0) {
+          const futureRows = futureDates.map((occDate) => ({
+            ...payload,
+            appointment_date: occDate,
+            recurrence_group_id: existing.recurrence_group_id,
+            recurrence_rule: serializedNewRule,
+            recurrence_end_date: effectiveEndDate,
+            is_personal: Boolean(appt.is_personal),
+            created_by: existing.created_by ?? actorId,
+            last_modified_by: actorId,
+            created_at: nowIso,
+            updated_at: nowIso,
+          }));
+          const { error: futureInsertErr } = await supabase.from('appointments').insert(futureRows);
+          if (futureInsertErr) {
+            throw new Error(formatSupabaseError(futureInsertErr, 'Failed to insert regenerated recurring appointments.'));
+          }
+        }
+      } else if (targetIds.length > 0) {
         const updatePayload = {
           ...payload,
+          recurrence_rule: isNowRecurring ? serializedNewRule : existing.recurrence_rule,
           updated_at: nowIso,
           last_modified_by: actorId,
         };
-        const futurePayload = { ...updatePayload };
+        const futurePayload: Record<string, unknown> = { ...updatePayload };
         delete futurePayload.appointment_date;
 
         const { error: updateErr } = await supabase
@@ -552,6 +614,9 @@ export async function saveAppointment(appt: Partial<Appointment> & { id?: string
     }
 
     // Default / Single update
+    if (isNowRecurring) {
+      payload.recurrence_rule = serializedNewRule;
+    }
     const { data, error } = await supabase
       .from('appointments')
       .update({ ...payload, updated_at: nowIso, last_modified_by: actorId })
@@ -584,23 +649,27 @@ export async function saveAppointment(appt: Partial<Appointment> & { id?: string
     }
   }
 
-  const recurrenceRule = (appt.recurrence_rule || 'none').toLowerCase();
+  const parsedInsertRule = parseRecurrenceRule(
+    appt.recurrence_rule,
+    appt.recurrence_end_date ?? null,
+    appt.appointment_date ?? null,
+  );
 
-  if (recurrenceRule !== 'none' && appt.appointment_date) {
+  if (parsedInsertRule && appt.appointment_date) {
     const recurrenceGroupId = appt.recurrence_group_id || crypto.randomUUID();
-    const recurrenceEndDate = appt.recurrence_end_date || null;
-    const occurrenceDates = generateRecurringOccurrenceDates(
-      appt.appointment_date,
-      recurrenceRule,
-      recurrenceEndDate,
-    );
+    const occurrenceDates = generateRecurrenceDates(parsedInsertRule, appt.appointment_date);
+    if (occurrenceDates.length === 0) {
+      throw new Error('No recurring dates fall within the selected range. Please check the repeat settings.');
+    }
+    const serializedRule = serializeRecurrenceRule(parsedInsertRule);
+    const effectiveEndDate = resolveEffectiveEndDate(parsedInsertRule, occurrenceDates) || appt.recurrence_end_date || null;
 
     const rows = occurrenceDates.map((occDate) => ({
       ...payload,
       appointment_date: occDate,
-      recurrence_rule: recurrenceRule,
+      recurrence_rule: serializedRule,
       recurrence_group_id: recurrenceGroupId,
-      recurrence_end_date: recurrenceEndDate,
+      recurrence_end_date: effectiveEndDate,
       is_personal: Boolean(appt.is_personal),
       created_by: appt.created_by ?? actorId,
       last_modified_by: actorId,
@@ -622,7 +691,7 @@ export async function saveAppointment(appt: Partial<Appointment> & { id?: string
       await logAudit(
         'INSERT',
         'appointments',
-        `Created ${inserted.length} recurring (${recurrenceRule}) appointments for "${first.client_name}"`,
+        `Created ${inserted.length} recurring (${serializedRule}) appointments for "${first.client_name}"`,
         null,
         first as unknown as Record<string, unknown>,
         actorId,
@@ -1478,6 +1547,9 @@ export async function createTask(input: {
   notes?: string;
   due_date?: string | null;
   status?: TaskStatus;
+  recurrence_rule?: string | null;
+  recurrence_group_id?: string | null;
+  recurrence_end_date?: string | null;
 }): Promise<Task> {
   const payload: {
     user_id?: string;
@@ -1486,6 +1558,9 @@ export async function createTask(input: {
     notes: string;
     due_date: string | null;
     status: TaskStatus;
+    recurrence_rule?: string | null;
+    recurrence_group_id?: string | null;
+    recurrence_end_date?: string | null;
   } = {
     title: input.title,
     action_category: input.action_category,
@@ -1495,6 +1570,15 @@ export async function createTask(input: {
   };
   if (input.user_id) {
     payload.user_id = input.user_id;
+  }
+  if (input.recurrence_rule !== undefined) {
+    payload.recurrence_rule = input.recurrence_rule;
+  }
+  if (input.recurrence_group_id !== undefined) {
+    payload.recurrence_group_id = input.recurrence_group_id;
+  }
+  if (input.recurrence_end_date !== undefined) {
+    payload.recurrence_end_date = input.recurrence_end_date;
   }
 
   const { data, error } = await supabase
@@ -1506,7 +1590,92 @@ export async function createTask(input: {
   return data;
 }
 
-export async function updateTask(id: string, updates: Partial<Pick<Task, 'title' | 'action_category' | 'notes' | 'due_date' | 'status'>>): Promise<Task> {
+export async function createRecurringTasks(input: {
+  user_id?: string;
+  title: string;
+  action_category: TaskActionCategory;
+  notes?: string;
+  start_date: string;
+  status?: TaskStatus;
+  recurrence: RecurrenceConfig;
+  subtasks?: string[];
+}): Promise<Task[]> {
+  const occurrenceDates = generateRecurrenceDates(input.recurrence, input.start_date);
+  if (occurrenceDates.length === 0) {
+    throw new Error('No recurring task dates match the selected range.');
+  }
+
+  const recurrenceGroupId = crypto.randomUUID();
+  const serializedRule = serializeRecurrenceRule(input.recurrence);
+  const effectiveEndDate = resolveEffectiveEndDate(input.recurrence, occurrenceDates);
+  const resolvedUserId = input.user_id || (await resolveCurrentUserId()) || undefined;
+
+  const rows = occurrenceDates.map((dueDate) => {
+    const row: Record<string, unknown> = {
+      title: input.title,
+      action_category: input.action_category,
+      notes: input.notes || '',
+      due_date: dueDate,
+      status: input.status || 'Not Started',
+      recurrence_rule: serializedRule,
+      recurrence_group_id: recurrenceGroupId,
+      recurrence_end_date: effectiveEndDate,
+    };
+    if (resolvedUserId) {
+      row.user_id = resolvedUserId;
+    }
+    return row;
+  });
+
+  const { data, error } = await supabase
+    .from('calendar_tasks')
+    .insert(rows)
+    .select('*');
+  if (error) {
+    throw new Error(formatSupabaseError(error, 'Failed to create recurring tasks.'));
+  }
+
+  const created = ((data || []) as Task[]).sort((a, b) =>
+    (a.due_date || '') < (b.due_date || '') ? -1 : (a.due_date || '') > (b.due_date || '') ? 1 : 0,
+  );
+
+  if (input.subtasks && input.subtasks.length > 0 && created.length > 0) {
+    const subtaskRows = created.flatMap((t) =>
+      input.subtasks!.map((subTitle) => ({ task_id: t.id, title: subTitle })),
+    );
+    await supabase.from('subtasks').insert(subtaskRows);
+  }
+
+  if (created[0]) {
+    await logAudit(
+      'INSERT',
+      'calendar_tasks',
+      `Created ${created.length} recurring task(s) "${created[0].title}" (${serializedRule})`,
+      null,
+      created[0] as unknown as Record<string, unknown>,
+      resolvedUserId || null,
+    );
+  }
+
+  return created;
+}
+
+export async function updateTask(
+  id: string,
+  updates: Partial<
+    Pick<
+      Task,
+      | 'title'
+      | 'action_category'
+      | 'notes'
+      | 'due_date'
+      | 'status'
+      | 'recurrence_rule'
+      | 'recurrence_group_id'
+      | 'recurrence_end_date'
+    >
+  >,
+): Promise<Task> {
   const { data, error } = await supabase
     .from('calendar_tasks')
     .update(updates)
@@ -1517,9 +1686,214 @@ export async function updateTask(id: string, updates: Partial<Pick<Task, 'title'
   return data;
 }
 
+function isSameOrFutureTaskOccurrence(
+  row: Pick<Task, 'id' | 'due_date'>,
+  current: Pick<Task, 'id' | 'due_date'>,
+): boolean {
+  if (row.id === current.id) return true;
+  if (row.due_date && current.due_date) {
+    return row.due_date >= current.due_date;
+  }
+  return false;
+}
+
+export async function updateRecurringTasks(
+  task: Task,
+  updates: Partial<
+    Pick<
+      Task,
+      | 'title'
+      | 'action_category'
+      | 'notes'
+      | 'due_date'
+      | 'status'
+      | 'recurrence_rule'
+      | 'recurrence_group_id'
+      | 'recurrence_end_date'
+    >
+  >,
+  scope: 'single' | 'future',
+  recurrenceConfig?: RecurrenceConfig | null,
+): Promise<Task> {
+  const effectiveDueDate = updates.due_date !== undefined ? updates.due_date : task.due_date;
+  const wasRecurring = Boolean(task.recurrence_group_id) || Boolean(parseRecurrenceRule(task.recurrence_rule));
+
+  // Case A: Converting a one-time task into a recurring series
+  if (!wasRecurring && recurrenceConfig && effectiveDueDate) {
+    const occDates = generateRecurrenceDates(recurrenceConfig, effectiveDueDate);
+    if (occDates.length === 0) {
+      throw new Error('No recurring task dates match the selected range.');
+    }
+    const recurrenceGroupId = crypto.randomUUID();
+    const serializedRule = serializeRecurrenceRule(recurrenceConfig);
+    const effectiveEndDate = resolveEffectiveEndDate(recurrenceConfig, occDates);
+
+    const updatedCurrent = await updateTask(task.id, {
+      ...updates,
+      due_date: effectiveDueDate,
+      recurrence_rule: serializedRule,
+      recurrence_group_id: recurrenceGroupId,
+      recurrence_end_date: effectiveEndDate,
+    });
+
+    const futureDates = occDates.filter((d) => d > effectiveDueDate);
+    if (futureDates.length > 0) {
+      const futureRows = futureDates.map((d) => ({
+        user_id: task.user_id,
+        title: updates.title ?? task.title,
+        action_category: updates.action_category ?? task.action_category,
+        notes: updates.notes ?? task.notes,
+        due_date: d,
+        status: updates.status ?? task.status,
+        recurrence_rule: serializedRule,
+        recurrence_group_id: recurrenceGroupId,
+        recurrence_end_date: effectiveEndDate,
+      }));
+      const { error: insertErr } = await supabase.from('calendar_tasks').insert(futureRows);
+      if (insertErr) {
+        throw new Error(formatSupabaseError(insertErr, 'Updated task, but failed to generate future recurring tasks.'));
+      }
+    }
+
+    return updatedCurrent;
+  }
+
+  // Single occurrence edit or non-recurring task
+  if (scope === 'single' || !task.recurrence_group_id) {
+    return updateTask(task.id, updates);
+  }
+
+  // Case B: Future series edit for an already-recurring task
+  const { data: groupRows, error: fetchErr } = await supabase
+    .from('calendar_tasks')
+    .select('*')
+    .eq('recurrence_group_id', task.recurrence_group_id);
+  if (fetchErr) {
+    throw new Error(formatSupabaseError(fetchErr, 'Failed to load recurring task series.'));
+  }
+
+  const targets = ((groupRows || []) as Task[]).filter((row) => isSameOrFutureTaskOccurrence(row, task));
+  const strictlyFutureIds = targets.filter((r) => r.id !== task.id).map((r) => r.id);
+  const targetIds = targets.map((r) => r.id);
+
+  const existingParsed = parseRecurrenceRule(task.recurrence_rule, task.recurrence_end_date, task.due_date);
+  const existingSerialized = existingParsed ? serializeRecurrenceRule(existingParsed) : 'none';
+  const nextSerialized = recurrenceConfig ? serializeRecurrenceRule(recurrenceConfig) : 'none';
+  const ruleChanged = recurrenceConfig !== undefined && nextSerialized !== existingSerialized;
+
+  if (ruleChanged && recurrenceConfig === null) {
+    // Recurrence disabled for this & future tasks
+    if (strictlyFutureIds.length > 0) {
+      const { error: delErr } = await supabase.from('calendar_tasks').delete().in('id', strictlyFutureIds);
+      if (delErr) throw new Error(formatSupabaseError(delErr, 'Failed to remove future recurring tasks.'));
+    }
+    return updateTask(task.id, {
+      ...updates,
+      recurrence_rule: null,
+      recurrence_group_id: null,
+      recurrence_end_date: null,
+    });
+  }
+
+  if (ruleChanged && recurrenceConfig && effectiveDueDate) {
+    // Recurrence pattern updated — regenerate future occurrences
+    if (strictlyFutureIds.length > 0) {
+      const { error: delErr } = await supabase.from('calendar_tasks').delete().in('id', strictlyFutureIds);
+      if (delErr) throw new Error(formatSupabaseError(delErr, 'Failed to update recurring task series.'));
+    }
+    const occDates = generateRecurrenceDates(recurrenceConfig, effectiveDueDate);
+    if (occDates.length === 0) {
+      throw new Error('No recurring task dates match the selected range.');
+    }
+    const effectiveEndDate = resolveEffectiveEndDate(recurrenceConfig, occDates);
+    const updatedCurrent = await updateTask(task.id, {
+      ...updates,
+      due_date: effectiveDueDate,
+      recurrence_rule: nextSerialized,
+      recurrence_group_id: task.recurrence_group_id,
+      recurrence_end_date: effectiveEndDate,
+    });
+
+    const futureDates = occDates.filter((d) => d > effectiveDueDate);
+    if (futureDates.length > 0) {
+      const futureRows = futureDates.map((d) => ({
+        user_id: task.user_id,
+        title: updates.title ?? task.title,
+        action_category: updates.action_category ?? task.action_category,
+        notes: updates.notes ?? task.notes,
+        due_date: d,
+        status: updates.status ?? task.status,
+        recurrence_rule: nextSerialized,
+        recurrence_group_id: task.recurrence_group_id,
+        recurrence_end_date: effectiveEndDate,
+      }));
+      const { error: insertErr } = await supabase.from('calendar_tasks').insert(futureRows);
+      if (insertErr) {
+        throw new Error(formatSupabaseError(insertErr, 'Failed to regenerate future recurring tasks.'));
+      }
+    }
+
+    return updatedCurrent;
+  }
+
+  // Standard future update (preserve individual dates on other occurrences)
+  if (targetIds.length > 0) {
+    const sharedPayload: Record<string, unknown> = { ...updates };
+    delete sharedPayload.due_date;
+    if (Object.keys(sharedPayload).length > 0) {
+      const { error: bulkErr } = await supabase
+        .from('calendar_tasks')
+        .update(sharedPayload)
+        .in('id', targetIds);
+      if (bulkErr) {
+        throw new Error(formatSupabaseError(bulkErr, 'Failed to update recurring task series.'));
+      }
+    }
+  }
+
+  return updateTask(task.id, updates);
+}
+
 export async function deleteTask(id: string): Promise<void> {
   const { error } = await supabase.from('calendar_tasks').delete().eq('id', id);
   if (error) throw error;
+}
+
+export async function deleteRecurringTasks(
+  task: Pick<Task, 'id' | 'recurrence_group_id' | 'due_date' | 'title'>,
+  scope: 'single' | 'future',
+): Promise<number> {
+  if (scope === 'single' || !task.recurrence_group_id) {
+    await deleteTask(task.id);
+    return 1;
+  }
+
+  const { data: groupRows, error: fetchErr } = await supabase
+    .from('calendar_tasks')
+    .select('id, due_date')
+    .eq('recurrence_group_id', task.recurrence_group_id);
+  if (fetchErr) {
+    throw new Error(formatSupabaseError(fetchErr, 'Failed to load recurring tasks for deletion.'));
+  }
+
+  const targets = ((groupRows || []) as Pick<Task, 'id' | 'due_date'>[]).filter((row) =>
+    isSameOrFutureTaskOccurrence(row, task),
+  );
+  const targetIds = targets.map((r) => r.id);
+  if (targetIds.length === 0) {
+    await deleteTask(task.id);
+    return 1;
+  }
+
+  const { error: delErr } = await supabase
+    .from('calendar_tasks')
+    .delete()
+    .in('id', targetIds);
+  if (delErr) {
+    throw new Error(formatSupabaseError(delErr, 'Failed to delete recurring tasks.'));
+  }
+
+  return targetIds.length;
 }
 
 // --- Subtasks API ---
@@ -1981,7 +2355,7 @@ export async function createFocusSession(
 
 export async function updateFocusSession(
   id: string,
-  updates: Partial<Pick<FocusSession, 'current_task_index' | 'task_started_at' | 'task_deadline_at' | 'completed_task_ids' | 'skipped_task_ids' | 'status'>>,
+  updates: Partial<Pick<FocusSession, 'tasks' | 'current_task_index' | 'task_started_at' | 'task_deadline_at' | 'completed_task_ids' | 'skipped_task_ids' | 'status'>>,
 ): Promise<FocusSession> {
   const { data, error } = await supabase
     .from('focus_sessions')
@@ -2891,6 +3265,22 @@ export interface CsvImportPreview {
   roleCounts: Record<CustomerRole, number>;
 }
 
+export function normalizeCustomerFullName(raw: string): string {
+  const cleaned = (raw || '').trim().replace(/\s+/g, ' ');
+  if (!cleaned || !cleaned.includes(',')) return cleaned;
+
+  if (/,\s*(llc|inc|incorporated|corp|corporation|co|company|ltd|limited|llp|lp|pa|pc|pllc)\b\.?$/i.test(cleaned)) {
+    return cleaned;
+  }
+
+  const [lastPart, ...rest] = cleaned.split(',');
+  const lastName = (lastPart || '').trim();
+  const firstName = rest.join(' ').trim();
+  if (!lastName || !firstName) return cleaned;
+
+  return `${firstName} ${lastName}`.replace(/\s+/g, ' ').trim();
+}
+
 export function buildCsvImportPreview(params: {
   rows: Record<string, string>[];
   existingCustomers: Customer[];
@@ -2959,7 +3349,7 @@ export function buildCsvImportPreview(params: {
       const last = getCol(row, ['lastname', 'last', 'lname']);
       rawName = [first, last].filter(Boolean).join(' ');
     }
-    const fullName = rawName.trim().replace(/\s+/g, ' ');
+    const fullName = normalizeCustomerFullName(rawName);
     if (!fullName) {
       skippedNoName++;
       continue;

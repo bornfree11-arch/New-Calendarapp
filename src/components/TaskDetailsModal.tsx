@@ -12,14 +12,30 @@ import {
 import {
   getTaskDetails,
   createTask,
+  createRecurringTasks,
   updateTask,
+  updateRecurringTasks,
   deleteTask,
+  deleteRecurringTasks,
   addSubtask,
   updateSubtask,
   deleteSubtask,
   createSubtasksBulk,
 } from '@/lib/store';
-import { formatDateLong } from '@/lib/dateUtils';
+import { formatDateLong, formatDateMMDDYYYY } from '@/lib/dateUtils';
+import { RecurrenceCard } from '@/components/RecurrenceCard';
+import {
+  RecurrenceConfig,
+  createDefaultRecurrenceConfig,
+  computeDefaultEndDate,
+  formatCompactRecurrenceLabel,
+  generateRecurrenceDates,
+  getTodayNYISO,
+  getWeekdayForISO,
+  isValidISODate,
+  parseRecurrenceRule,
+  isRecurringRule,
+} from '@/utils/recurrenceEngine';
 import {
   BirthdayLanguage,
   ParsedBirthdayTask,
@@ -50,6 +66,7 @@ import {
   CheckCircle2,
   AlertCircle,
   Phone,
+  Repeat,
 } from 'lucide-react';
 
 interface TaskDetailsModalProps {
@@ -107,6 +124,14 @@ export function TaskDetailsModal({
   const [newSubtask, setNewSubtask] = useState('');
   const [pendingSubtasks, setPendingSubtasks] = useState<{ title: string }[]>([]);
 
+  const [recurrenceEnabled, setRecurrenceEnabled] = useState(false);
+  const [recurrenceConfig, setRecurrenceConfig] = useState<RecurrenceConfig>(() =>
+    createDefaultRecurrenceConfig(defaultDueDate || getTodayNYISO()),
+  );
+  const [weekdaysCustomized, setWeekdaysCustomized] = useState(false);
+  const [updateScope, setUpdateScope] = useState<'single' | 'future'>('single');
+  const [showDeleteScopeConfirm, setShowDeleteScopeConfirm] = useState(false);
+
   const [birthdayContext, setBirthdayContext] = useState<ParsedBirthdayTask | null>(null);
   const [greetingLanguage, setGreetingLanguage] = useState<BirthdayLanguage>('es');
   const [addressToParent, setAddressToParent] = useState(false);
@@ -127,15 +152,21 @@ export function TaskDetailsModal({
 
   const load = useCallback(async () => {
     if (isNew) {
+      const initialDue = defaultDueDate || '';
       setTask(null);
       setTitle('');
       setCategory('Other');
       setNotes('');
-      setDueDate(defaultDueDate || '');
+      setDueDate(initialDue);
       setStatus('Not Started');
       setSubtasks([]);
       setPendingSubtasks([]);
       setHistory([]);
+      setRecurrenceEnabled(false);
+      setRecurrenceConfig(createDefaultRecurrenceConfig(initialDue || getTodayNYISO()));
+      setWeekdaysCustomized(false);
+      setUpdateScope('single');
+      setShowDeleteScopeConfirm(false);
       setBirthdayContext(null);
       setGreetingSubject('');
       setGreetingMessage('');
@@ -151,6 +182,8 @@ export function TaskDetailsModal({
     setError('');
     setGreetingFeedback(null);
     setSentChannels({});
+    setShowDeleteScopeConfirm(false);
+    setUpdateScope('single');
     greetingInteractedRef.current = false;
     try {
       const { task: t, subtasks: st, history: h } = await getTaskDetails(taskId);
@@ -167,6 +200,11 @@ export function TaskDetailsModal({
       setStatus(t.status);
       setSubtasks(st);
       setHistory(h);
+
+      const parsedRec = parseRecurrenceRule(t.recurrence_rule, t.recurrence_end_date, t.due_date);
+      setRecurrenceEnabled(Boolean(parsedRec));
+      setRecurrenceConfig(parsedRec || createDefaultRecurrenceConfig(t.due_date || getTodayNYISO()));
+      setWeekdaysCustomized(Boolean(parsedRec && parsedRec.frequency === 'weekly'));
 
       if (isBirthdayTask(t)) {
         const initialParsed = parseBirthdayTask(t);
@@ -341,26 +379,142 @@ export function TaskDetailsModal({
     }
   }
 
+  const isOriginallyRecurring = Boolean(
+    !isNew && task && isRecurringRule(task.recurrence_rule, task.recurrence_group_id),
+  );
+  const existingRecurrenceBadge = task ? formatCompactRecurrenceLabel(task.recurrence_rule) : '';
+
+  function handleDueDateChange(nextDate: string) {
+    setDueDate(nextDate);
+    if (isValidISODate(nextDate)) {
+      setRecurrenceConfig((prev) => {
+        const nextWeekdays = weekdaysCustomized ? prev.weekdays : [getWeekdayForISO(nextDate)];
+        const nextEndDate =
+          prev.endMode === 'date' && (!isValidISODate(prev.endDate) || prev.endDate < nextDate)
+            ? computeDefaultEndDate(nextDate, prev.frequency)
+            : prev.endDate;
+        return {
+          ...prev,
+          weekdays: nextWeekdays,
+          endDate: nextEndDate,
+        };
+      });
+    }
+  }
+
+  function handleRecurrenceEnabledChange(nextEnabled: boolean) {
+    setRecurrenceEnabled(nextEnabled);
+    if (nextEnabled) {
+      const baseDate = isValidISODate(dueDate) ? dueDate : getTodayNYISO();
+      if (!isValidISODate(dueDate)) {
+        setDueDate(baseDate);
+      }
+      setRecurrenceConfig((prev) => {
+        const nextWeekdays = weekdaysCustomized ? prev.weekdays : [getWeekdayForISO(baseDate)];
+        const nextEndDate =
+          prev.endMode === 'date' && (!isValidISODate(prev.endDate) || prev.endDate < baseDate)
+            ? computeDefaultEndDate(baseDate, prev.frequency)
+            : prev.endDate;
+        return {
+          ...prev,
+          weekdays: nextWeekdays,
+          endDate: nextEndDate,
+        };
+      });
+    }
+  }
+
+  function handleRecurrenceConfigChange(next: RecurrenceConfig) {
+    if (
+      next.frequency === 'weekly' &&
+      JSON.stringify(next.weekdays) !== JSON.stringify(recurrenceConfig.weekdays)
+    ) {
+      setWeekdaysCustomized(true);
+    }
+    setRecurrenceConfig(next);
+  }
+
   async function handleSave() {
     setError('');
     if (!title.trim()) {
       setError('Title is required.');
       return;
     }
+
+    const dueDateValue = dueDate || null;
+    if (recurrenceEnabled) {
+      if (!dueDateValue || !isValidISODate(dueDateValue)) {
+        setError('Please select a due date for a repeating task.');
+        return;
+      }
+      if (
+        recurrenceConfig.endMode === 'date' &&
+        isValidISODate(recurrenceConfig.endDate) &&
+        recurrenceConfig.endDate < dueDateValue
+      ) {
+        setError('Repeat end date must be on or after the due date.');
+        return;
+      }
+      const preview = generateRecurrenceDates(recurrenceConfig, dueDateValue);
+      if (preview.length === 0) {
+        setError('No repeating dates match the selected range.');
+        return;
+      }
+    }
+
     setSaving(true);
     try {
-      const dueDateValue = dueDate || null;
       if (isNew || !task) {
-        const created = await createTask({
-          title: title.trim(),
-          action_category: category,
-          notes: notes.trim(),
-          due_date: dueDateValue,
-          status,
-        });
-        if (pendingSubtasks.length > 0) {
-          await createSubtasksBulk(created.id, pendingSubtasks.map(s => s.title));
+        if (recurrenceEnabled && dueDateValue) {
+          await createRecurringTasks({
+            user_id: currentUser?.id,
+            title: title.trim(),
+            action_category: category,
+            notes: notes.trim(),
+            start_date: dueDateValue,
+            status,
+            recurrence: recurrenceConfig,
+            subtasks: pendingSubtasks.map((s) => s.title),
+          });
+        } else {
+          const created = await createTask({
+            user_id: currentUser?.id,
+            title: title.trim(),
+            action_category: category,
+            notes: notes.trim(),
+            due_date: dueDateValue,
+            status,
+          });
+          if (pendingSubtasks.length > 0) {
+            await createSubtasksBulk(created.id, pendingSubtasks.map(s => s.title));
+          }
         }
+      } else if (isOriginallyRecurring) {
+        await updateRecurringTasks(
+          task,
+          {
+            title: title.trim(),
+            action_category: category,
+            notes: notes.trim(),
+            due_date: dueDateValue,
+            status,
+          },
+          updateScope,
+          updateScope === 'future' ? (recurrenceEnabled ? recurrenceConfig : null) : undefined,
+        );
+      } else if (recurrenceEnabled && dueDateValue) {
+        await updateRecurringTasks(
+          task,
+          {
+            title: title.trim(),
+            action_category: category,
+            notes: notes.trim(),
+            due_date: dueDateValue,
+            status,
+          },
+          'future',
+          recurrenceConfig,
+        );
       } else {
         await updateTask(task.id, {
           title: title.trim(),
@@ -381,11 +535,20 @@ export function TaskDetailsModal({
     }
   }
 
-  async function handleDelete() {
+  async function handleDelete(scope?: 'single' | 'future') {
     if (!task) return;
+    if (isOriginallyRecurring && task.recurrence_group_id && !scope) {
+      setShowDeleteScopeConfirm(true);
+      return;
+    }
     setSaving(true);
+    setError('');
     try {
-      await deleteTask(task.id);
+      if (isOriginallyRecurring && task.recurrence_group_id && scope) {
+        await deleteRecurringTasks(task, scope);
+      } else {
+        await deleteTask(task.id);
+      }
       onChanged();
       onClose();
     } catch (err) {
@@ -441,9 +604,18 @@ export function TaskDetailsModal({
         onClick={e => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 sticky top-0 bg-white z-10">
-          <h2 className="text-lg font-semibold text-slate-800">
-            {isNew ? 'New Task' : 'Task Details'}
-          </h2>
+          <div className="flex items-center gap-2 min-w-0">
+            <h2 className="text-lg font-semibold text-slate-800 whitespace-nowrap">
+              {isNew ? 'New Task' : 'Task Details'}
+            </h2>
+            {!isNew && isOriginallyRecurring && (
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 truncate">
+                <span aria-hidden="true">·</span>
+                <Repeat className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{existingRecurrenceBadge || 'Repeating'}</span>
+              </span>
+            )}
+          </div>
           <button onClick={onClose} className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition">
             <X className="w-5 h-5" />
           </button>
@@ -504,16 +676,74 @@ export function TaskDetailsModal({
             </div>
 
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">Due Date</label>
+              <label className="block text-sm font-medium text-slate-700 mb-1">
+                Due Date
+                {dueDate && (
+                  <span className="ml-1.5 text-xs font-normal text-slate-400 tabular-nums">
+                    ({formatDateMMDDYYYY(dueDate)})
+                  </span>
+                )}
+              </label>
               <div className="relative">
                 <CalendarIcon className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
                 <input
                   type="date"
                   value={dueDate}
-                  onChange={e => setDueDate(e.target.value)}
+                  onChange={e => handleDueDateChange(e.target.value)}
                   className="w-full pl-9 pr-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none transition"
                 />
               </div>
+            </div>
+
+            {/* Repeat / Recurrence Card */}
+            <div className="space-y-3">
+              <RecurrenceCard
+                enabled={recurrenceEnabled}
+                onEnabledChange={handleRecurrenceEnabledChange}
+                config={recurrenceConfig}
+                onChange={handleRecurrenceConfigChange}
+                startDate={dueDate}
+                itemLabel="task"
+                disabled={isOriginallyRecurring && updateScope === 'single'}
+              />
+
+              {isOriginallyRecurring && (
+                <div className="border border-teal-200 bg-teal-50/50 rounded-xl p-3.5 space-y-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-teal-900">
+                    <Repeat className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+                    <span>Apply edits to</span>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="flex items-center gap-2.5 cursor-pointer select-none text-sm text-slate-800">
+                      <input
+                        type="radio"
+                        name="taskUpdateScope"
+                        value="single"
+                        checked={updateScope === 'single'}
+                        onChange={() => setUpdateScope('single')}
+                        className="text-teal-600 focus:ring-teal-500 w-4 h-4"
+                      />
+                      <span className="font-medium">This task only</span>
+                    </label>
+                    <label className="flex items-center gap-2.5 cursor-pointer select-none text-sm text-slate-800">
+                      <input
+                        type="radio"
+                        name="taskUpdateScope"
+                        value="future"
+                        checked={updateScope === 'future'}
+                        onChange={() => setUpdateScope('future')}
+                        className="text-teal-600 focus:ring-teal-500 w-4 h-4"
+                      />
+                      <span className="font-medium">This and all future tasks</span>
+                    </label>
+                  </div>
+                  {updateScope === 'single' && (
+                    <p className="text-[11px] text-slate-500">
+                      Select &ldquo;This and all future tasks&rdquo; to edit the repeat pattern across future occurrences.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             {!isNew && task && birthdayContext && (
@@ -844,11 +1074,56 @@ export function TaskDetailsModal({
               </div>
             )}
 
+            {/* Inline Recurring Delete Scope Confirmation */}
+            {showDeleteScopeConfirm && !isNew && task && (
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-semibold text-slate-800">
+                      Delete Repeating Task
+                    </div>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Choose whether to delete only this task or this and all future tasks in the series.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => setShowDeleteScopeConfirm(false)}
+                    className="p-1 text-slate-400 hover:text-slate-600 rounded"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => handleDelete('single')}
+                    className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 transition disabled:opacity-50"
+                  >
+                    {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    This task only
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => handleDelete('future')}
+                    className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-red-600 hover:bg-red-700 text-white transition disabled:opacity-50"
+                  >
+                    {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    This and all future tasks
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Actions */}
             <div className="flex items-center justify-between pt-2">
               {!isNew && task ? (
                 <button
-                  onClick={handleDelete}
+                  type="button"
+                  onClick={() => handleDelete()}
                   disabled={saving}
                   className="flex items-center gap-1.5 text-sm text-red-600 hover:bg-red-50 px-3 py-2 rounded-lg transition disabled:opacity-50"
                 >
@@ -857,12 +1132,14 @@ export function TaskDetailsModal({
               ) : <div />}
               <div className="flex items-center gap-2">
                 <button
+                  type="button"
                   onClick={onClose}
                   className="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg transition"
                 >
                   Cancel
                 </button>
                 <button
+                  type="button"
                   onClick={handleSave}
                   disabled={saving}
                   className="px-4 py-2 text-sm font-medium text-white bg-teal-600 hover:bg-teal-700 rounded-lg transition shadow-sm disabled:opacity-50 flex items-center gap-1.5"

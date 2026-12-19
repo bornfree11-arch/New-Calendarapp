@@ -3,6 +3,7 @@ import { getTasks } from '@/lib/store';
 import { Task, TaskStatus, TASK_STATUSES } from '@/types';
 import { TaskDetailsModal, CATEGORY_COLORS, STATUS_COLORS } from '@/components/TaskDetailsModal';
 import { formatDateLong, parseDateISO, formatDateISO, isEmbedded } from '@/lib/dateUtils';
+import { isRecurringRule, formatCompactRecurrenceLabel } from '@/utils/recurrenceEngine';
 import {
   ChevronLeft,
   Plus,
@@ -180,6 +181,8 @@ function FilterChip({ label, count, active, onClick }: { label: string; count: n
 function TaskRow({ task, onClick }: { task: Task; onClick: () => void }) {
   const isCompleted = task.status === 'Completed';
   const dueOverdue = task.due_date && !isCompleted && new Date(task.due_date) < new Date(new Date().toDateString());
+  const repeating = isRecurringRule(task.recurrence_rule, task.recurrence_group_id);
+  const recLabel = formatCompactRecurrenceLabel(task.recurrence_rule);
 
   return (
     <button
@@ -198,6 +201,15 @@ function TaskRow({ task, onClick }: { task: Task; onClick: () => void }) {
           <span className={`text-sm font-medium truncate ${isCompleted ? 'text-slate-400 line-through' : 'text-slate-800'}`}>
             {task.title}
           </span>
+          {repeating && (
+            <span
+              title={recLabel ? `Repeats ${recLabel}` : 'Repeating task'}
+              aria-label="Repeating task"
+              className="text-xs font-semibold text-teal-600 shrink-0"
+            >
+              ↻
+            </span>
+          )}
           <span className={`text-xs px-2 py-0.5 rounded-full shrink-0 ${CATEGORY_COLORS[task.action_category]}`}>
             {task.action_category}
           </span>
