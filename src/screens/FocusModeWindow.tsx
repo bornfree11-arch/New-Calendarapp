@@ -111,10 +111,24 @@ function sortFocusTasks(tasks: DraftTask[]): DraftTask[] {
   return [...activeTimed, ...activeZero, ...ignored];
 }
 
-function groupActiveAboveIgnored(tasks: DraftTask[]): DraftTask[] {
-  const active = tasks.filter(ft => ft.state === 'active');
-  const ignored = tasks.filter(ft => ft.state === 'ignored');
-  return [...active, ...ignored];
+function groupActiveAboveIgnored(tasks: DraftTask[], newlyActivatedIds?: Set<string>): DraftTask[] {
+  const existingActive: DraftTask[] = [];
+  const newlyActivated: DraftTask[] = [];
+  const ignored: DraftTask[] = [];
+
+  for (const ft of tasks) {
+    if (ft.state === 'active') {
+      if (newlyActivatedIds && newlyActivatedIds.has(ft.taskId)) {
+        newlyActivated.push(ft);
+      } else {
+        existingActive.push(ft);
+      }
+    } else {
+      ignored.push(ft);
+    }
+  }
+
+  return [...existingActive, ...newlyActivated, ...ignored];
 }
 
 function toDraftRow(task: Task): DraftTask {
@@ -168,6 +182,7 @@ export function FocusModeWindow({ onClose, focusSession }: FocusModeWindowProps)
 
 function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeof useAuth>['profile']; hook: FocusSessionHook; onClose: () => void }) {
   const [focusTasks, setFocusTasks] = useState<DraftTask[]>([]);
+  const [hasManualOrder, setHasManualOrder] = useState(false);
   const [committed, setCommitted] = useState<{ tasks: DraftTask[] } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -175,6 +190,7 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
   const [starting, setStarting] = useState(false);
   const { permission: notifPermission, requestPermission } = useNotificationPermission();
   const dragIndexRef = useRef<number | null>(null);
+  const newlyActivatedIdsRef = useRef<Set<string>>(new Set());
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
 
   // Auto-scroll state for drag-and-drop
@@ -258,10 +274,16 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
     try {
       const saved = localStorage.getItem(storageKey);
       if (saved) {
-        const parsed = JSON.parse(saved) as { draft?: DraftTask[]; committed?: { tasks: DraftTask[] } | null };
+        const parsed = JSON.parse(saved) as {
+          draft?: DraftTask[];
+          committed?: { tasks: DraftTask[] } | null;
+          hasManualOrder?: boolean;
+        };
         if (parsed.committed) {
           setCommitted(parsed.committed);
           setFocusTasks(parsed.committed.tasks);
+          setHasManualOrder(false);
+          newlyActivatedIdsRef.current.clear();
           setLoading(false);
           return;
         }
@@ -288,6 +310,8 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
             .filter(t => !existingIds.has(t.id))
             .map(toDraftRow);
           setFocusTasks([...refreshed, ...newEligible]);
+          setHasManualOrder(Boolean(parsed.hasManualOrder));
+          newlyActivatedIdsRef.current.clear();
           setLoading(false);
           return;
         }
@@ -299,6 +323,8 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
         return a.created_at < b.created_at ? -1 : 1;
       });
       setFocusTasks(eligible.map(toDraftRow));
+      setHasManualOrder(false);
+      newlyActivatedIdsRef.current.clear();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load tasks.');
     } finally {
@@ -313,9 +339,9 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
   useEffect(() => {
     if (!storageKey || loading) return;
     if (committed) return;
-    const payload = JSON.stringify({ draft: focusTasks, committed: null });
+    const payload = JSON.stringify({ draft: focusTasks, committed: null, hasManualOrder });
     localStorage.setItem(storageKey, payload);
-  }, [focusTasks, storageKey, loading, committed]);
+  }, [focusTasks, hasManualOrder, storageKey, loading, committed]);
 
   const isLocked = committed !== null;
 
@@ -348,6 +374,7 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
     setFocusTasks(prev => {
       const target = prev.find(ft => ft.taskId === taskId);
       if (!target || target.state === 'active') return prev;
+      newlyActivatedIdsRef.current.add(taskId);
       return prev.map(ft =>
         ft.taskId === taskId ? { ...ft, state: 'active' as FocusState } : ft,
       );
@@ -358,9 +385,11 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
     if (isLocked) return;
     const val = Math.max(0, Math.min(23, parseInt(raw) || 0));
     setFocusTasks(prev =>
-      prev.map(ft =>
-        ft.taskId === taskId ? { ...ft, hours: val, state: 'active' as FocusState } : ft,
-      ),
+      prev.map(ft => {
+        if (ft.taskId !== taskId) return ft;
+        if (ft.state !== 'active') newlyActivatedIdsRef.current.add(taskId);
+        return { ...ft, hours: val, state: 'active' as FocusState };
+      }),
     );
   }
 
@@ -368,31 +397,48 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
     if (isLocked) return;
     const val = Math.max(0, Math.min(59, parseInt(raw) || 0));
     setFocusTasks(prev =>
-      prev.map(ft =>
-        ft.taskId === taskId ? { ...ft, minutes: val, state: 'active' as FocusState } : ft,
-      ),
+      prev.map(ft => {
+        if (ft.taskId !== taskId) return ft;
+        if (ft.state !== 'active') newlyActivatedIdsRef.current.add(taskId);
+        return { ...ft, minutes: val, state: 'active' as FocusState };
+      }),
     );
   }
 
   function commitTaskOrder() {
     if (isLocked) return;
-    reorderWithScrollAnchor(prev => sortFocusTasks(prev));
+    const newlyActivated = new Set(newlyActivatedIdsRef.current);
+    newlyActivatedIdsRef.current.clear();
+    reorderWithScrollAnchor(prev =>
+      hasManualOrder
+        ? groupActiveAboveIgnored(prev, newlyActivated)
+        : sortFocusTasks(prev),
+    );
   }
 
   function applyPreset(taskId: string, presetMinutes: number) {
     if (isLocked) return;
     const hours = Math.floor(presetMinutes / 60);
     const minutes = presetMinutes % 60;
+    const newlyActivated = new Set(newlyActivatedIdsRef.current);
+    newlyActivatedIdsRef.current.clear();
     reorderWithScrollAnchor(prev => {
+      const target = prev.find(ft => ft.taskId === taskId);
+      if (target && target.state === 'ignored') {
+        newlyActivated.add(taskId);
+      }
       const next = prev.map(ft =>
         ft.taskId === taskId ? { ...ft, hours, minutes, state: 'active' as FocusState } : ft,
       );
-      return sortFocusTasks(next);
+      return hasManualOrder
+        ? groupActiveAboveIgnored(next, newlyActivated)
+        : sortFocusTasks(next);
     });
   }
 
   function toggleIgnore(taskId: string) {
     if (isLocked) return;
+    newlyActivatedIdsRef.current.delete(taskId);
     reorderWithScrollAnchor(prev => {
       const target = prev.find(ft => ft.taskId === taskId);
       if (!target) return prev;
@@ -402,7 +448,12 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
           ? { ...ft, state: (activating ? 'active' : 'ignored') as FocusState }
           : ft,
       );
-      return activating ? sortFocusTasks(next) : groupActiveAboveIgnored(next);
+      if (!activating) {
+        return groupActiveAboveIgnored(next);
+      }
+      return hasManualOrder
+        ? groupActiveAboveIgnored(next, new Set([taskId]))
+        : sortFocusTasks(next);
     });
   }
 
@@ -434,7 +485,9 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
     dragIndexRef.current = null;
     setDragOverIndex(null);
     if (dragIndex === null || dragIndex === dropIndex) return;
-    setFocusTasks(prev => {
+    setHasManualOrder(true);
+    newlyActivatedIdsRef.current.clear();
+    reorderWithScrollAnchor(prev => {
       const next = [...prev];
       const [moved] = next.splice(dragIndex, 1);
       next.splice(dropIndex, 0, moved);
@@ -471,6 +524,8 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
   function handleStartNewPrep() {
     if (!storageKey) return;
     setCommitted(null);
+    setHasManualOrder(false);
+    newlyActivatedIdsRef.current.clear();
     setStartMessage('');
     localStorage.removeItem(storageKey);
     loadTasks();
@@ -605,14 +660,22 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
                   </span>
                   <div className="flex items-center gap-2">
                     <button
-                      onClick={() => reorderWithScrollAnchor(prev => sortFocusTasks(prev.map(ft => ({ ...ft, state: 'active' }))))}
+                      onClick={() => {
+                        setHasManualOrder(false);
+                        newlyActivatedIdsRef.current.clear();
+                        reorderWithScrollAnchor(prev => sortFocusTasks(prev.map(ft => ({ ...ft, state: 'active' }))));
+                      }}
                       className="text-xs font-medium text-teal-600 hover:text-teal-700 transition"
                     >
                       Activate All
                     </button>
                     <span className="text-slate-300">·</span>
                     <button
-                      onClick={() => reorderWithScrollAnchor(prev => prev.map(ft => ({ ...ft, state: 'ignored' })))}
+                      onClick={() => {
+                        setHasManualOrder(false);
+                        newlyActivatedIdsRef.current.clear();
+                        reorderWithScrollAnchor(prev => prev.map(ft => ({ ...ft, state: 'ignored' })));
+                      }}
                       className="text-xs font-medium text-slate-500 hover:text-slate-700 transition"
                     >
                       Ignore All
