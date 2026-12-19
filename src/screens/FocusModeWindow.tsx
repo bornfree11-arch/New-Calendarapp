@@ -181,22 +181,19 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const dragClientYRef = useRef<number | null>(null);
   const autoScrollRafRef = useRef<number | null>(null);
-  const pendingFocusRef = useRef<{ taskId: string; field: 'hours' | 'minutes' } | null>(null);
+  const pendingScrollRestoreRef = useRef<{ scrollTop: number; windowY: number } | null>(null);
+  const [scrollRestoreSeq, setScrollRestoreSeq] = useState(0);
 
   useLayoutEffect(() => {
-    const pending = pendingFocusRef.current;
+    const pending = pendingScrollRestoreRef.current;
     if (!pending) return;
-    pendingFocusRef.current = null;
+    pendingScrollRestoreRef.current = null;
     const container = scrollContainerRef.current;
-    if (!container) return;
-    const inputs = Array.from(container.querySelectorAll<HTMLInputElement>('input[data-focus-task-id]'));
-    const target = inputs.find(
-      el => el.dataset.focusTaskId === pending.taskId && el.dataset.focusField === pending.field,
-    );
-    if (target && document.activeElement !== target) {
-      target.focus();
+    if (container) {
+      container.scrollTop = pending.scrollTop;
     }
-  }, [focusTasks]);
+    window.scrollTo({ top: pending.windowY, behavior: 'instant' });
+  }, [focusTasks, scrollRestoreSeq]);
 
   const EDGE_ZONE = 60; // pixels from top/bottom edge where auto-scroll activates
   const MAX_SCROLL_SPEED = 14; // pixels per frame at the very edge
@@ -334,50 +331,59 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
     return activeTasks.every(ft => (ft.hours * 60 + ft.minutes) > 0);
   }, [activeTasks]);
 
-  function activateTask(taskId: string, field?: 'hours' | 'minutes') {
+  function reorderWithScrollAnchor(updater: (prev: DraftTask[]) => DraftTask[]) {
+    const container = scrollContainerRef.current;
+    const prevScrollTop = container ? container.scrollTop : 0;
+    const prevWindowY = window.scrollY;
+    pendingScrollRestoreRef.current = {
+      scrollTop: prevScrollTop,
+      windowY: prevWindowY,
+    };
+    setFocusTasks(updater);
+    setScrollRestoreSeq(seq => seq + 1);
+  }
+
+  function activateTask(taskId: string) {
     if (isLocked) return;
     setFocusTasks(prev => {
       const target = prev.find(ft => ft.taskId === taskId);
       if (!target || target.state === 'active') return prev;
-      if (field) {
-        pendingFocusRef.current = { taskId, field };
-      }
-      const next = prev.map(ft =>
+      return prev.map(ft =>
         ft.taskId === taskId ? { ...ft, state: 'active' as FocusState } : ft,
       );
-      return sortFocusTasks(next);
     });
   }
 
   function updateHours(taskId: string, raw: string) {
     if (isLocked) return;
     const val = Math.max(0, Math.min(23, parseInt(raw) || 0));
-    pendingFocusRef.current = { taskId, field: 'hours' };
-    setFocusTasks(prev => {
-      const next = prev.map(ft =>
+    setFocusTasks(prev =>
+      prev.map(ft =>
         ft.taskId === taskId ? { ...ft, hours: val, state: 'active' as FocusState } : ft,
-      );
-      return sortFocusTasks(next);
-    });
+      ),
+    );
   }
 
   function updateMinutes(taskId: string, raw: string) {
     if (isLocked) return;
     const val = Math.max(0, Math.min(59, parseInt(raw) || 0));
-    pendingFocusRef.current = { taskId, field: 'minutes' };
-    setFocusTasks(prev => {
-      const next = prev.map(ft =>
+    setFocusTasks(prev =>
+      prev.map(ft =>
         ft.taskId === taskId ? { ...ft, minutes: val, state: 'active' as FocusState } : ft,
-      );
-      return sortFocusTasks(next);
-    });
+      ),
+    );
+  }
+
+  function commitTaskOrder() {
+    if (isLocked) return;
+    reorderWithScrollAnchor(prev => sortFocusTasks(prev));
   }
 
   function applyPreset(taskId: string, presetMinutes: number) {
     if (isLocked) return;
     const hours = Math.floor(presetMinutes / 60);
     const minutes = presetMinutes % 60;
-    setFocusTasks(prev => {
+    reorderWithScrollAnchor(prev => {
       const next = prev.map(ft =>
         ft.taskId === taskId ? { ...ft, hours, minutes, state: 'active' as FocusState } : ft,
       );
@@ -387,7 +393,7 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
 
   function toggleIgnore(taskId: string) {
     if (isLocked) return;
-    setFocusTasks(prev => {
+    reorderWithScrollAnchor(prev => {
       const target = prev.find(ft => ft.taskId === taskId);
       if (!target) return prev;
       const activating = target.state === 'ignored';
@@ -480,7 +486,7 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
       <div
         ref={scrollContainerRef}
         onDragOver={handleContainerDragOver}
-        className="bg-slate-50 rounded-2xl shadow-2xl w-full max-w-[640px] max-h-[90vh] overflow-y-auto"
+        className="bg-slate-50 rounded-2xl shadow-2xl w-full max-w-[640px] max-h-[90vh] overflow-y-auto [overflow-anchor:none]"
         onClick={e => e.stopPropagation()}
       >
         {/* Header */}
@@ -599,14 +605,14 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
                   </span>
                   <div className="flex items-center gap-2">
                     <button
-                      onClick={() => setFocusTasks(prev => sortFocusTasks(prev.map(ft => ({ ...ft, state: 'active' }))))}
+                      onClick={() => reorderWithScrollAnchor(prev => sortFocusTasks(prev.map(ft => ({ ...ft, state: 'active' }))))}
                       className="text-xs font-medium text-teal-600 hover:text-teal-700 transition"
                     >
                       Activate All
                     </button>
                     <span className="text-slate-300">·</span>
                     <button
-                      onClick={() => setFocusTasks(prev => prev.map(ft => ({ ...ft, state: 'ignored' })))}
+                      onClick={() => reorderWithScrollAnchor(prev => prev.map(ft => ({ ...ft, state: 'ignored' })))}
                       className="text-xs font-medium text-slate-500 hover:text-slate-700 transition"
                     >
                       Ignore All
@@ -630,6 +636,7 @@ function PreparationView({ profile, hook, onClose }: { profile: ReturnType<typeo
                     onActivateTask={activateTask}
                     onHoursChange={updateHours}
                     onMinutesChange={updateMinutes}
+                    onCommitTaskOrder={commitTaskOrder}
                     onPresetSelect={applyPreset}
                     onToggleIgnore={toggleIgnore}
                   />
@@ -1343,9 +1350,10 @@ interface TaskDragRowProps {
   onDragLeave: () => void;
   onDrop: (e: React.DragEvent, index: number) => void;
   onDragEnd: () => void;
-  onActivateTask: (taskId: string, field?: 'hours' | 'minutes') => void;
+  onActivateTask: (taskId: string) => void;
   onHoursChange: (taskId: string, value: string) => void;
   onMinutesChange: (taskId: string, value: string) => void;
+  onCommitTaskOrder: () => void;
   onPresetSelect: (taskId: string, presetMinutes: number) => void;
   onToggleIgnore: (taskId: string) => void;
 }
@@ -1363,17 +1371,36 @@ function TaskDragRow({
   onActivateTask,
   onHoursChange,
   onMinutesChange,
+  onCommitTaskOrder,
   onPresetSelect,
   onToggleIgnore,
 }: TaskDragRowProps) {
+  const rowRef = useRef<HTMLDivElement | null>(null);
   const todayStr = formatDateISO(new Date());
   const isOverdue = dueDate < todayStr;
   const isIgnored = state === 'ignored';
   const totalTaskMinutes = hours * 60 + minutes;
   const isMissingDuration = !isIgnored && !isLocked && totalTaskMinutes === 0;
 
+  function handleTimeInputsBlur(e: React.FocusEvent<HTMLDivElement>) {
+    const nextFocused = e.relatedTarget as Node | null;
+    if (nextFocused && rowRef.current?.contains(nextFocused)) {
+      return;
+    }
+    onCommitTaskOrder();
+  }
+
+  function handleTimeInputKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      onCommitTaskOrder();
+      e.currentTarget.blur();
+    }
+  }
+
   return (
     <div
+      ref={rowRef}
       draggable={!isLocked}
       onDragStart={() => onDragStart(index)}
       onDragOver={(e) => onDragOver(e, index)}
@@ -1418,7 +1445,7 @@ function TaskDragRow({
 
           <div className="flex items-center flex-wrap gap-2 mt-2">
             <label className="text-xs text-slate-500 font-medium">Estimate:</label>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1" onBlur={handleTimeInputsBlur}>
               <input
                 type="number"
                 min={0}
@@ -1426,9 +1453,10 @@ function TaskDragRow({
                 value={hours || ''}
                 data-focus-task-id={taskId}
                 data-focus-field="hours"
-                onFocus={() => onActivateTask(taskId, 'hours')}
-                onClick={() => onActivateTask(taskId, 'hours')}
+                onFocus={() => onActivateTask(taskId)}
+                onClick={() => onActivateTask(taskId)}
                 onChange={(e) => onHoursChange(taskId, e.target.value)}
+                onKeyDown={handleTimeInputKeyDown}
                 placeholder="0"
                 disabled={isLocked}
                 className={`w-12 px-2 py-1 text-sm border rounded-lg text-center focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none transition disabled:bg-slate-100 disabled:text-slate-400 ${
@@ -1447,9 +1475,10 @@ function TaskDragRow({
                 value={minutes || ''}
                 data-focus-task-id={taskId}
                 data-focus-field="minutes"
-                onFocus={() => onActivateTask(taskId, 'minutes')}
-                onClick={() => onActivateTask(taskId, 'minutes')}
+                onFocus={() => onActivateTask(taskId)}
+                onClick={() => onActivateTask(taskId)}
                 onChange={(e) => onMinutesChange(taskId, e.target.value)}
+                onKeyDown={handleTimeInputKeyDown}
                 placeholder="0"
                 disabled={isLocked}
                 className={`w-12 px-2 py-1 text-sm border rounded-lg text-center focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none transition disabled:bg-slate-100 disabled:text-slate-400 ${
