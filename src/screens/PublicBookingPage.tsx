@@ -7,6 +7,7 @@ import {
   PublicBookingContext,
   PublicBusySlot,
   PublicBookResult,
+  PublicBookingNotifyResult,
 } from '@/lib/store';
 import { BookingService } from '@/types';
 import {
@@ -91,6 +92,7 @@ export function PublicBookingPage({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
   const [confirmedBooking, setConfirmedBooking] = useState<PublicBookResult | null>(null);
+  const [notifyResult, setNotifyResult] = useState<PublicBookingNotifyResult | null>(null);
   const [logoError, setLogoError] = useState(false);
 
   const formOpenedAtRef = useRef<number>(Date.now());
@@ -187,6 +189,21 @@ export function PublicBookingPage({
     }
   }, [company?.id, selectedDate, confirmedBooking, fetchBusySlotsForDate]);
 
+  useEffect(() => {
+    if (confirmedBooking || !company?.id || !selectedDate) return;
+    const refreshOnFocus = () => {
+      if (document.visibilityState === 'visible') {
+        fetchBusySlotsForDate(company.id, selectedDate);
+      }
+    };
+    window.addEventListener('focus', refreshOnFocus);
+    document.addEventListener('visibilitychange', refreshOnFocus);
+    return () => {
+      window.removeEventListener('focus', refreshOnFocus);
+      document.removeEventListener('visibilitychange', refreshOnFocus);
+    };
+  }, [company?.id, selectedDate, confirmedBooking, fetchBusySlotsForDate]);
+
   const zonedToday = useMemo(() => getZonedNowParts(businessTimezone), [businessTimezone]);
   const maxAdvanceDays = useMemo(() => getMaxAdvanceDays(availability), [availability]);
   const maxAllowedDateISO = useMemo(
@@ -206,6 +223,14 @@ export function PublicBookingPage({
       businessTimezone,
     });
   }, [selectedDate, selectedService, availability, busySlots, businessTimezone]);
+
+  useEffect(() => {
+    if (!selectedStartTime || loadingSlots) return;
+    const stillOpen = slotResult.slots.some((s) => s.startTime24 === selectedStartTime);
+    if (!stillOpen) {
+      setSelectedStartTime('');
+    }
+  }, [selectedStartTime, slotResult.slots, loadingSlots]);
 
   const anyInPersonService = useMemo(
     () => services.some((s) => s.allowed_format === 'in_person' || s.allowed_format === 'both'),
@@ -316,11 +341,16 @@ export function PublicBookingPage({
         elapsedSeconds,
       });
 
+      const notifyRes = await notifyPublicBooking(res.manage_token, 'booked');
+      setNotifyResult(notifyRes);
       setConfirmedBooking(res);
-      await notifyPublicBooking(res.manage_token, 'booked');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to confirm booking. Please try again.';
-      setSubmitError(msg);
+      const rawMsg = err instanceof Error ? err.message : 'Unable to confirm booking. Please try again.';
+      const cleanMsg = rawMsg.replace(/^SLOT_UNAVAILABLE:\s*/i, '').trim() || rawMsg;
+      setSubmitError(cleanMsg);
+      if (/SLOT_UNAVAILABLE|already booked|just booked|no longer available/i.test(rawMsg)) {
+        setSelectedStartTime('');
+      }
       if (company?.id && selectedDate) {
         fetchBusySlotsForDate(company.id, selectedDate);
       }
@@ -331,6 +361,7 @@ export function PublicBookingPage({
 
   function handleResetForNewBooking() {
     setConfirmedBooking(null);
+    setNotifyResult(null);
     setSelectedStartTime('');
     setNotes('');
     setSubmitError('');
@@ -446,10 +477,18 @@ export function PublicBookingPage({
               </div>
               <div>
                 <h2 className="text-xl font-bold text-slate-900">Appointment Confirmed</h2>
-                <p className="text-sm text-slate-600 mt-0.5">
-                  A confirmation email with your reschedule and cancel link has been sent to{' '}
-                  <span className="font-semibold text-slate-800">{clientEmail}</span>.
-                </p>
+                {notifyResult?.clientEmailSent ? (
+                  <p className="text-sm text-slate-600 mt-0.5">
+                    A confirmation email with your reschedule and cancel link has been sent to{' '}
+                    <span className="font-semibold text-slate-800">{clientEmail}</span>.
+                  </p>
+                ) : (
+                  <p className="text-sm text-amber-800 mt-0.5">
+                    Your appointment is confirmed, but we could not send a confirmation email to{' '}
+                    <span className="font-semibold text-amber-950">{clientEmail}</span> right now.
+                    Please save or bookmark the reschedule/cancel link below.
+                  </p>
+                )}
               </div>
             </div>
 

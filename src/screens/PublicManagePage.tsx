@@ -204,15 +204,22 @@ export function PublicManagePage({ token, isEmbed }: PublicManagePageProps) {
         newDate,
         newStartTime,
       });
-      await notifyPublicBooking(token, 'rescheduled');
+      const notifyRes = await notifyPublicBooking(token, 'rescheduled');
       await loadAppointment();
       setMode('overview');
       setNewStartTime('');
       setActionSuccess(
-        `Your appointment has been rescheduled to ${formatDateMMDDYYYY(newDate)} at ${formatTime12(newStartTime)}.`,
+        notifyRes.clientEmailSent
+          ? `Your appointment has been rescheduled to ${formatDateMMDDYYYY(newDate)} at ${formatTime12(newStartTime)}. A confirmation email has been sent.`
+          : `Your appointment has been rescheduled to ${formatDateMMDDYYYY(newDate)} at ${formatTime12(newStartTime)}. Please save this link for your records (confirmation email could not be sent right now).`,
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to reschedule appointment.');
+      const rawMsg = err instanceof Error ? err.message : 'Unable to reschedule appointment.';
+      const cleanMsg = rawMsg.replace(/^SLOT_UNAVAILABLE:\s*/i, '').trim() || rawMsg;
+      setError(cleanMsg);
+      if (/SLOT_UNAVAILABLE|already booked|just booked|no longer available/i.test(rawMsg)) {
+        setNewStartTime('');
+      }
       if (company?.id && newDate && appt?.id) {
         fetchBusySlotsForDate(company.id, newDate, appt.id);
       }
@@ -230,10 +237,14 @@ export function PublicManagePage({ token, isEmbed }: PublicManagePageProps) {
         manageToken: token,
         action: 'cancel',
       });
-      await notifyPublicBooking(token, 'cancelled');
+      const notifyRes = await notifyPublicBooking(token, 'cancelled');
       await loadAppointment();
       setMode('overview');
-      setActionSuccess('Your appointment has been cancelled. Our office has been notified.');
+      setActionSuccess(
+        notifyRes.officeAlertSent || notifyRes.staffWhatsappSent
+          ? 'Your appointment has been cancelled. Our office has been notified.'
+          : 'Your appointment has been cancelled.',
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to cancel appointment.');
     } finally {

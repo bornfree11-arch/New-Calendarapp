@@ -1395,21 +1395,99 @@ export async function publicManageAppointment(params: {
   return data;
 }
 
+export interface PublicBookingNotifyResult {
+  status: 'sent' | 'partial' | 'failed';
+  emailSent: boolean;
+  clientEmailSent: boolean;
+  officeAlertSent: boolean;
+  whatsappSent: boolean;
+  staffWhatsappSent: boolean;
+  clientEmailError?: string;
+  officeAlertError?: string;
+  officeAlertWarning?: string;
+  whatsappError?: string;
+  staffWhatsappError?: string;
+  error?: string;
+}
+
 export async function notifyPublicBooking(
   manageToken: string,
   event: 'booked' | 'rescheduled' | 'cancelled',
-): Promise<void> {
+): Promise<PublicBookingNotifyResult> {
   try {
-    await supabase.functions.invoke('public-booking-notify', {
+    const { data, error } = await supabase.functions.invoke('public-booking-notify', {
       method: 'POST',
-      body: JSON.stringify({
+      body: {
         manage_token: manageToken,
         event,
         app_origin: typeof window !== 'undefined' ? window.location.origin : '',
-      }),
+      },
     });
-  } catch {
-    // Email notification failure must not block booking/reschedule confirmation UI
+
+    if (error) {
+      const errMsg = formatSupabaseError(error, 'Failed to invoke public-booking-notify.');
+      console.error('[notifyPublicBooking] Edge function error:', errMsg);
+      return {
+        status: 'failed',
+        emailSent: false,
+        clientEmailSent: false,
+        officeAlertSent: false,
+        whatsappSent: false,
+        staffWhatsappSent: false,
+        error: errMsg,
+      };
+    }
+
+    const payload = (data || {}) as Record<string, unknown>;
+    const clientEmailSent = Boolean(payload.client_email_sent);
+    const officeAlertSent = Boolean(payload.office_alert_sent);
+    const emailSent = Boolean(payload.emailSent ?? (clientEmailSent || officeAlertSent));
+    const whatsappSent = Boolean(payload.whatsapp_sent ?? payload.whatsappSent);
+    const staffWhatsappSent = Boolean(payload.staff_whatsapp_sent ?? payload.staffWhatsappSent);
+    const rawStatus = typeof payload.status === 'string' ? payload.status : '';
+    const status: 'sent' | 'partial' | 'failed' =
+      rawStatus === 'sent' || rawStatus === 'partial' || rawStatus === 'failed'
+        ? rawStatus
+        : emailSent || whatsappSent || staffWhatsappSent
+          ? 'sent'
+          : 'failed';
+
+    if (!clientEmailSent && payload.client_email_error) {
+      console.error('[notifyPublicBooking] Client email failed:', payload.client_email_error);
+    }
+    if (!officeAlertSent && payload.office_alert_error) {
+      console.error('[notifyPublicBooking] Office alert email failed:', payload.office_alert_error);
+    }
+    if (payload.office_alert_warning) {
+      console.warn('[notifyPublicBooking] Office alert warning:', payload.office_alert_warning);
+    }
+
+    return {
+      status,
+      emailSent,
+      clientEmailSent,
+      officeAlertSent,
+      whatsappSent,
+      staffWhatsappSent,
+      clientEmailError: typeof payload.client_email_error === 'string' ? payload.client_email_error : undefined,
+      officeAlertError: typeof payload.office_alert_error === 'string' ? payload.office_alert_error : undefined,
+      officeAlertWarning: typeof payload.office_alert_warning === 'string' ? payload.office_alert_warning : undefined,
+      whatsappError: typeof payload.whatsapp_error === 'string' ? payload.whatsapp_error : undefined,
+      staffWhatsappError: typeof payload.staff_whatsapp_error === 'string' ? payload.staff_whatsapp_error : undefined,
+      error: typeof payload.error === 'string' ? payload.error : undefined,
+    };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Failed to send booking notifications.';
+    console.error('[notifyPublicBooking] Unexpected error:', errMsg);
+    return {
+      status: 'failed',
+      emailSent: false,
+      clientEmailSent: false,
+      officeAlertSent: false,
+      whatsappSent: false,
+      staffWhatsappSent: false,
+      error: errMsg,
+    };
   }
 }
 

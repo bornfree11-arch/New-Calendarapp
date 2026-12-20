@@ -8,9 +8,9 @@ const corsHeaders = {
 
 const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
 const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-const resendApiKey = Deno.env.get("RESEND_API_KEY");
-const birdApiKey = Deno.env.get("BIRD_API_KEY");
-const birdFromNumber = Deno.env.get("BIRD_FROM_NUMBER");
+const resendApiKey = (Deno.env.get("RESEND_API_KEY") || "").trim();
+const birdApiKey = (Deno.env.get("BIRD_API_KEY") || "").trim();
+const birdFromNumber = (Deno.env.get("BIRD_FROM_NUMBER") || "").trim();
 const officeAlertEmailEnv = (Deno.env.get("OFFICE_ALERT_EMAIL") || "").trim();
 const publicAppUrlEnv = (Deno.env.get("PUBLIC_APP_URL") || "").trim();
 
@@ -253,6 +253,48 @@ async function insertSentEmail(params: {
     return false;
   }
   return false;
+}
+
+async function logNotificationAttempt(params: {
+  appointmentId: string;
+  channel: "email" | "sms";
+  recipientAddress: string;
+  deliveryStatus: "pending" | "sent" | "failed";
+  birdMessageId?: string | null;
+  errorCode?: string | null;
+  errorDescription?: string | null;
+  templateSlug?: string | null;
+  templateParams?: Record<string, unknown> | null;
+  originalMessage: string;
+}): Promise<void> {
+  try {
+    const { error } = await supabase.from("reminder_attempts").insert({
+      appointment_id: params.appointmentId,
+      channel: params.channel,
+      recipient_address: params.recipientAddress || "unknown",
+      bird_message_id: params.birdMessageId ?? null,
+      delivery_status: params.deliveryStatus,
+      error_code: params.errorCode ?? null,
+      error_description: params.errorDescription ?? null,
+      status_timestamp: new Date().toISOString(),
+      template_slug: params.templateSlug ?? null,
+      template_params: params.templateParams ?? null,
+      original_message: params.originalMessage,
+      is_retry: false,
+      parent_attempt_id: null,
+    });
+    if (error) {
+      console.error(
+        `[public-booking-notify] Failed to insert reminder_attempts row for appointment ${params.appointmentId}:`,
+        error.message,
+      );
+    }
+  } catch (err) {
+    console.error(
+      `[public-booking-notify] Exception inserting reminder_attempts row for appointment ${params.appointmentId}:`,
+      err instanceof Error ? err.message : err,
+    );
+  }
 }
 
 interface BirdTemplateData {
@@ -513,7 +555,7 @@ async function sendResendEmail(
   html: string,
 ): Promise<{ success: boolean; error?: string }> {
   if (!resendApiKey) {
-    return { success: false, error: "RESEND_API_KEY is not configured." };
+    return { success: false, error: "RESEND_API_KEY is not configured in edge function secrets." };
   }
   try {
     const res = await fetch("https://api.resend.com/emails", {
@@ -861,13 +903,27 @@ Deno.serve(async (req: Request) => {
     // Collect deduplicated office alert recipients: OFFICE_ALERT_EMAIL, active admins, assigned coworker
     const officeRecipients = new Set<string>();
     if (officeAlertEmailEnv) {
-      officeRecipients.add(officeAlertEmailEnv.toLowerCase());
+      for (const addr of officeAlertEmailEnv.split(/[,;]+/)) {
+        const cleaned = addr.trim().toLowerCase();
+        if (cleaned) officeRecipients.add(cleaned);
+      }
+    } else {
+      console.warn(
+        `[public-booking-notify] OFFICE_ALERT_EMAIL secret is not configured for appointment ${appt.id}; falling back to active admin/assigned staff emails.`,
+      );
     }
 
-    const { data: officeProfiles } = await supabase
+    const { data: officeProfiles, error: officeProfilesErr } = await supabase
       .from("profiles")
       .select("id, full_name, email, phone, role, status, notify_day_of_whatsapp, notify_20min_before")
       .eq("status", "active");
+
+    if (officeProfilesErr) {
+      console.error(
+        `[public-booking-notify] Failed to query active profiles for appointment ${appt.id}:`,
+        officeProfilesErr.message,
+      );
+    }
 
     let assignedProfile: ProfileRow | null = null;
     for (const p of (officeProfiles || []) as ProfileRow[]) {
@@ -901,8 +957,10 @@ Deno.serve(async (req: Request) => {
 
     // Run Resend emails and Bird WhatsApp independently so failures never block one another
     const clientEmailTask = async (): Promise<{ sent: boolean; error?: string }> => {
-      if (!appt.client_email || !appt.client_email.trim()) {
-        return { sent: false };
+      const targetEmail = (appt.client_email || "").trim().toLowerCase();
+      if (!targetEmail) {
+        console.warn(`[public-booking-notify] Skipping client email for appointment ${appt.id}: client_email is empty.`);
+        return { sent: false, error: "Client email address is missing on appointment." };
       }
       const clientEmail = buildClientEmailContent({
         appt,
@@ -911,7 +969,7 @@ Deno.serve(async (req: Request) => {
         manageUrl,
       });
       const res = await sendResendEmail(
-        appt.client_email.trim(),
+        targetEmail,
         clientEmail.subject,
         clientEmail.text,
         clientEmail.html,
@@ -921,11 +979,25 @@ Deno.serve(async (req: Request) => {
           customer_id: appt.customer_id || null,
           appointment_id: appt.id,
           channel: "email",
-          recipient_email: appt.client_email.trim().toLowerCase(),
+          recipient_email: targetEmail,
           recipient_phone: appt.client_phone || null,
           recipient_name: appt.client_name,
           subject: clientEmail.subject,
           body: clientEmail.text,
+        });
+      } else {
+        console.error(
+          `[public-booking-notify] Client ${event} email failed for appointment ${appt.id} (${targetEmail}): ${res.error}`,
+        );
+        await logNotificationAttempt({
+          appointmentId: appt.id,
+          channel: "email",
+          recipientAddress: targetEmail,
+          deliveryStatus: "failed",
+          errorCode: !resendApiKey ? "MISSING_RESEND_API_KEY" : "RESEND_ERROR",
+          errorDescription: res.error || "Unknown Resend email failure.",
+          templateSlug: `public_booking_${event}_client_email`,
+          originalMessage: `Client ${event} email (${clientEmail.subject}) to ${targetEmail}`,
         });
       }
       return { sent: res.success, error: res.error };
@@ -933,7 +1005,21 @@ Deno.serve(async (req: Request) => {
 
     const officeAlertTask = async (): Promise<{ sent: boolean; error?: string }> => {
       if (recipientList.length === 0) {
-        return { sent: false };
+        const missingMsg = !officeAlertEmailEnv
+          ? "OFFICE_ALERT_EMAIL is not configured and no active admin or assigned staff email was found."
+          : "No valid office alert email recipients were found.";
+        console.error(`[public-booking-notify] Office alert skipped for appointment ${appt.id}: ${missingMsg}`);
+        await logNotificationAttempt({
+          appointmentId: appt.id,
+          channel: "email",
+          recipientAddress: officeAlertEmailEnv || "OFFICE_ALERT_EMAIL_MISSING",
+          deliveryStatus: "failed",
+          errorCode: !officeAlertEmailEnv ? "MISSING_OFFICE_ALERT_EMAIL" : "NO_OFFICE_RECIPIENTS",
+          errorDescription: missingMsg,
+          templateSlug: `public_booking_${event}_office_alert`,
+          originalMessage: `Office alert email (${event}) for ${appt.client_name} failed: ${missingMsg}`,
+        });
+        return { sent: false, error: missingMsg };
       }
       const officeEmail = buildOfficeAlertContent({ appt, serviceName, event });
       const res = await sendResendEmail(
@@ -942,6 +1028,21 @@ Deno.serve(async (req: Request) => {
         officeEmail.text,
         officeEmail.html,
       );
+      if (!res.success) {
+        console.error(
+          `[public-booking-notify] Office alert email failed for appointment ${appt.id} (${recipientList.join(", ")}): ${res.error}`,
+        );
+        await logNotificationAttempt({
+          appointmentId: appt.id,
+          channel: "email",
+          recipientAddress: recipientList.join(", "),
+          deliveryStatus: "failed",
+          errorCode: !resendApiKey ? "MISSING_RESEND_API_KEY" : "RESEND_ERROR",
+          errorDescription: res.error || "Unknown Resend office alert failure.",
+          templateSlug: `public_booking_${event}_office_alert`,
+          originalMessage: `Office alert email (${officeEmail.subject}) to ${recipientList.join(", ")}`,
+        });
+      }
       return { sent: res.success, error: res.error };
     };
 
@@ -981,32 +1082,45 @@ Deno.serve(async (req: Request) => {
         appointmentTime,
       };
 
+      const actionLabel = event === "rescheduled" ? "reschedule" : "confirmation";
+      const originalMessage = `WhatsApp appointment ${actionLabel} (${formatLabel} – ${serviceName}) to ${appt.client_name} for ${appointmentDate} at ${appointmentTime}${manageUrl ? ` (${manageUrl})` : ""}`;
+      const templateParams = {
+        company_name: templateData.companyName,
+        first_name: templateData.firstName,
+        appointment_date: templateData.appointmentDate,
+        appointment_time: templateData.appointmentTime,
+        company_address: templateData.companyAddress,
+        callback_number: templateData.callbackNumber,
+      };
+
       const waRes = await sendBirdWhatsApp(appt.client_phone, templateData);
       if (!waRes.success) {
+        console.error(
+          `[public-booking-notify] Client WhatsApp failed for appointment ${appt.id} (${appt.client_phone}): ${waRes.error}`,
+        );
+        await logNotificationAttempt({
+          appointmentId: appt.id,
+          channel: "sms",
+          recipientAddress: appt.client_phone,
+          deliveryStatus: "failed",
+          errorCode: !birdApiKey || !birdFromNumber ? "MISSING_BIRD_CONFIG" : "BIRD_API_ERROR",
+          errorDescription: waRes.error || "Unknown Bird WhatsApp failure.",
+          templateSlug: "appointment_confirmation",
+          templateParams,
+          originalMessage,
+        });
         return { sent: false, error: waRes.error };
       }
 
-      const actionLabel = event === "rescheduled" ? "reschedule" : "confirmation";
-      const originalMessage = `WhatsApp appointment ${actionLabel} (${formatLabel} – ${serviceName}) to ${appt.client_name} for ${appointmentDate} at ${appointmentTime}${manageUrl ? ` (${manageUrl})` : ""}`;
-
-      await supabase.from("reminder_attempts").insert({
-        appointment_id: appt.id,
+      await logNotificationAttempt({
+        appointmentId: appt.id,
         channel: "sms",
-        recipient_address: appt.client_phone,
-        bird_message_id: waRes.birdMessageId || null,
-        delivery_status: "pending",
-        template_slug: "appointment_confirmation",
-        template_params: {
-          company_name: templateData.companyName,
-          first_name: templateData.firstName,
-          appointment_date: templateData.appointmentDate,
-          appointment_time: templateData.appointmentTime,
-          company_address: templateData.companyAddress,
-          callback_number: templateData.callbackNumber,
-        },
-        original_message: originalMessage,
-        is_retry: false,
-        parent_attempt_id: null,
+        recipientAddress: appt.client_phone,
+        deliveryStatus: "pending",
+        birdMessageId: waRes.birdMessageId || null,
+        templateSlug: "appointment_confirmation",
+        templateParams,
+        originalMessage,
       });
 
       const subjectPrefix =
@@ -1036,9 +1150,6 @@ Deno.serve(async (req: Request) => {
       if (event === "cancelled") {
         return { sent: false };
       }
-      if (!birdApiKey) {
-        return { sent: false };
-      }
 
       const resolvedStaff = await resolveStaffUser(appt.assigned_to, assignedProfile);
       const whatsappEnabled =
@@ -1051,31 +1162,46 @@ Deno.serve(async (req: Request) => {
       }
 
       const userConfData = buildUserConfTemplate(appt, serviceName, resolvedStaff.full_name);
+      const actionLabel = event === "rescheduled" ? "reschedule" : "confirmation";
+      const originalMessage = `WhatsApp staff ${actionLabel} (userconf) to ${resolvedStaff.full_name || userConfData.userFirstname} for ${userConfData.customerName} on ${userConfData.date} at ${userConfData.time}`;
+      const templateParams = {
+        user_firstname: userConfData.userFirstname,
+        type: userConfData.type,
+        customer_name: userConfData.customerName,
+        date: userConfData.date,
+        time: userConfData.time,
+      };
+
       const waRes = await sendBirdUserConf(resolvedStaff.phone, userConfData);
       if (!waRes.success) {
+        if (!waRes.skipped) {
+          console.error(
+            `[public-booking-notify] Staff WhatsApp failed for appointment ${appt.id} (${resolvedStaff.phone}): ${waRes.error}`,
+          );
+          await logNotificationAttempt({
+            appointmentId: appt.id,
+            channel: "sms",
+            recipientAddress: resolvedStaff.phone,
+            deliveryStatus: "failed",
+            errorCode: !birdApiKey || !birdFromNumber ? "MISSING_BIRD_CONFIG" : "BIRD_API_ERROR",
+            errorDescription: waRes.error || "Unknown Bird staff WhatsApp failure.",
+            templateSlug: "userconf",
+            templateParams,
+            originalMessage,
+          });
+        }
         return { sent: false, error: waRes.error };
       }
 
-      const actionLabel = event === "rescheduled" ? "reschedule" : "confirmation";
-      const originalMessage = `WhatsApp staff ${actionLabel} (userconf) to ${resolvedStaff.full_name || userConfData.userFirstname} for ${userConfData.customerName} on ${userConfData.date} at ${userConfData.time}`;
-
-      await supabase.from("reminder_attempts").insert({
-        appointment_id: appt.id,
+      await logNotificationAttempt({
+        appointmentId: appt.id,
         channel: "sms",
-        recipient_address: resolvedStaff.phone,
-        bird_message_id: waRes.birdMessageId || null,
-        delivery_status: "pending",
-        template_slug: "userconf",
-        template_params: {
-          user_firstname: userConfData.userFirstname,
-          type: userConfData.type,
-          customer_name: userConfData.customerName,
-          date: userConfData.date,
-          time: userConfData.time,
-        },
-        original_message: originalMessage,
-        is_retry: false,
-        parent_attempt_id: null,
+        recipientAddress: resolvedStaff.phone,
+        deliveryStatus: "pending",
+        birdMessageId: waRes.birdMessageId || null,
+        templateSlug: "userconf",
+        templateParams,
+        originalMessage,
       });
 
       await insertSentEmail({
@@ -1138,10 +1264,13 @@ Deno.serve(async (req: Request) => {
           : "Staff WhatsApp notification failed.";
 
     const emailSent = clientEmailSent || officeAlertSent;
+    const anySuccess = emailSent || whatsappSent || staffWhatsappSent;
+    const anyError = Boolean(clientEmailError || officeAlertError || whatsappError || staffWhatsappError);
+    const overallStatus = !anySuccess ? "failed" : anyError ? "partial" : "sent";
 
     return new Response(
       JSON.stringify({
-        status: emailSent || whatsappSent || staffWhatsappSent ? "sent" : "failed",
+        status: overallStatus,
         emailSent,
         whatsappSent,
         staffWhatsappSent,
@@ -1151,6 +1280,9 @@ Deno.serve(async (req: Request) => {
         staff_whatsapp_sent: staffWhatsappSent,
         client_email_error: clientEmailError,
         office_alert_error: officeAlertError,
+        office_alert_warning: !officeAlertEmailEnv
+          ? "OFFICE_ALERT_EMAIL secret is not configured."
+          : undefined,
         whatsapp_error: whatsappError,
         staff_whatsapp_error: staffWhatsappError,
         bird_message_id: birdMessageId,
@@ -1158,6 +1290,7 @@ Deno.serve(async (req: Request) => {
       { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
     );
   } catch (err) {
+    console.error("[public-booking-notify] Unhandled exception:", err instanceof Error ? err.message : err);
     return new Response(
       JSON.stringify({
         status: "failed",
