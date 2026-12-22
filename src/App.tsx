@@ -342,6 +342,8 @@ function AppContent() {
         focusCurrentTask={focusSession.currentTask}
         focusRemainingMs={focusSession.remainingMs}
         focusIsPaused={focusSession.isPaused}
+        focusPausedAt={focusSession.pausedAt}
+        focusNow={focusSession.now}
         onOpenFocus={() => setFocusOpen(true)}
         onOpenImportantContacts={() => setImportantContactsOpen(true)}
       />

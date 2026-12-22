@@ -28,6 +28,8 @@ import {
   BellOff,
   VolumeX,
   XCircle,
+  ChevronDown,
+  ArrowRight,
 } from 'lucide-react';
 
 type FocusState = 'active' | 'ignored';
@@ -71,6 +73,17 @@ function formatCountdown(ms: number): string {
   const s = totalSeconds % 60;
   if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+function formatPausedDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const s = totalSeconds % 60;
+  if (h > 0) {
+    return `${h}h ${m.toString().padStart(2, '0')}m`;
+  }
+  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
 }
 
 function formatSecondsDuration(totalSeconds: number): string {
@@ -788,6 +801,29 @@ function ActiveSessionView({ session, hook, onClose }: { session: FocusSession; 
   const [showPostpone, setShowPostpone] = useState(false);
   const [customPostpone, setCustomPostpone] = useState('');
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [showQueue, setShowQueue] = useState(false);
+
+  const pausedElapsedMs = isPaused && hook.pausedAt !== null
+    ? Math.max(0, hook.now - hook.pausedAt)
+    : 0;
+
+  const completedIds = useMemo(() => new Set(session.completed_task_ids), [session.completed_task_ids]);
+  const skippedIds = useMemo(() => new Set(session.skipped_task_ids), [session.skipped_task_ids]);
+
+  const nextUpcomingIndex = useMemo(() => {
+    for (let i = session.current_task_index + 1; i < session.tasks.length; i++) {
+      const t = session.tasks[i];
+      if (!completedIds.has(t.taskId) && !skippedIds.has(t.taskId)) {
+        return i;
+      }
+    }
+    return -1;
+  }, [session.tasks, session.current_task_index, completedIds, skippedIds]);
+
+  const totalSessionMinutes = useMemo(
+    () => session.tasks.reduce((sum, t) => sum + t.hours * 60 + t.minutes, 0),
+    [session.tasks],
+  );
 
   useEffect(() => {
     if (!currentTask) return;
@@ -900,10 +936,12 @@ function ActiveSessionView({ session, hook, onClose }: { session: FocusSession; 
   }
 
   const totalTasks = session.tasks.length;
-  const taskNumber = session.current_task_index + 1;
+  const taskNumber = totalTasks > 0
+    ? Math.min(totalTasks, Math.max(1, session.current_task_index + 1))
+    : 0;
   const completedCount = session.completed_task_ids.length;
   const skippedCount = session.skipped_task_ids.length;
-  const progress = ((completedCount + skippedCount) / totalTasks) * 100;
+  const progress = totalTasks > 0 ? ((completedCount + skippedCount) / totalTasks) * 100 : 0;
 
   return (
     <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" onClick={onClose}>
@@ -917,13 +955,22 @@ function ActiveSessionView({ session, hook, onClose }: { session: FocusSession; 
             <div className="flex items-center gap-2 min-w-0">
               <Timer className="w-5 h-5 text-teal-600 shrink-0" />
               <h2 className="text-base font-semibold text-slate-800 truncate">Focus Session</h2>
-              <span className="text-xs text-slate-400 shrink-0">
-                Task {taskNumber} of {totalTasks}
-              </span>
+              <button
+                type="button"
+                onClick={() => setShowQueue(q => !q)}
+                aria-expanded={showQueue}
+                aria-controls="focus-session-queue"
+                className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-800 hover:bg-slate-100 px-2 py-1 rounded-lg transition shrink-0"
+                title={showQueue ? 'Hide session queue' : 'Show session queue'}
+              >
+                <span className="tabular-nums">Task {taskNumber} of {totalTasks}</span>
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-200 ${showQueue ? 'rotate-180' : ''}`} />
+              </button>
               {isPaused && (
-                <span className="inline-flex items-center gap-1 text-xs font-semibold text-amber-800 bg-amber-100 border border-amber-200 px-2 py-0.5 rounded-full shrink-0">
-                  <Pause className="w-3 h-3" />
-                  Paused
+                <span className="inline-flex items-center gap-1 text-xs font-semibold text-amber-800 bg-amber-100 border border-amber-200 px-2 py-0.5 rounded-full shrink-0 font-mono tabular-nums">
+                  <Pause className="w-3 h-3 shrink-0" />
+                  <span className="hidden sm:inline">Paused · {formatPausedDuration(pausedElapsedMs)}</span>
+                  <span className="sm:hidden">{formatPausedDuration(pausedElapsedMs)}</span>
                 </span>
               )}
             </div>
@@ -1025,7 +1072,7 @@ function ActiveSessionView({ session, hook, onClose }: { session: FocusSession; 
                 ? 'bg-gradient-to-r from-amber-600 to-amber-700'
                 : 'bg-gradient-to-r from-teal-600 to-teal-700'
           }`}>
-            <div className="flex items-center justify-between mb-1">
+            <div className="flex items-center justify-between gap-2 flex-wrap mb-1">
               <div
                 className="flex items-center gap-2 text-teal-100 text-xs font-medium uppercase tracking-wide"
                 style={isAtZero ? { color: 'rgba(254,226,226,0.9)' } : isPaused ? { color: 'rgba(254,243,199,0.95)' } : undefined}
@@ -1034,21 +1081,23 @@ function ActiveSessionView({ session, hook, onClose }: { session: FocusSession; 
                 {isAtZero ? 'Time Expired' : isPaused ? 'Timer Paused' : 'Time Remaining'}
               </div>
               <div
-                className="text-xs text-teal-100"
+                className="flex items-center gap-2 text-xs text-teal-100 tabular-nums"
                 style={isAtZero ? { color: 'rgba(254,226,226,0.9)' } : isPaused ? { color: 'rgba(254,243,199,0.95)' } : undefined}
               >
-                {completedCount} done · {skippedCount} skipped
+                <span className="font-semibold text-white">Task {taskNumber} of {totalTasks}</span>
+                <span aria-hidden="true">·</span>
+                <span>{completedCount} done · {skippedCount} skipped</span>
               </div>
             </div>
             <div className="flex items-center justify-between gap-3 flex-wrap">
-              <div className="flex items-center gap-3">
-                <div className="text-3xl font-bold text-white font-mono">
+              <div className="flex items-center gap-3 flex-wrap">
+                <div className="text-3xl font-bold text-white font-mono tabular-nums">
                   {formatCountdown(remainingMs)}
                 </div>
                 {isPaused && (
-                  <span className="inline-flex items-center gap-1 text-xs font-semibold uppercase tracking-wide bg-white/20 text-white px-2.5 py-1 rounded-full">
-                    <Pause className="w-3 h-3" />
-                    Paused
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold bg-white/20 text-white px-2.5 py-1 rounded-full font-mono tabular-nums">
+                    <Pause className="w-3 h-3 shrink-0" />
+                    <span>Paused for {formatPausedDuration(pausedElapsedMs)}</span>
                   </span>
                 )}
               </div>
@@ -1091,25 +1140,153 @@ function ActiveSessionView({ session, hook, onClose }: { session: FocusSession; 
             </div>
           )}
 
-          {/* Current task info */}
-          <div className="bg-white rounded-xl border border-slate-200 p-4 mb-4">
-            <div className="flex items-center gap-2 flex-wrap mb-2">
-              <h3 className="text-lg font-semibold text-slate-800">{currentTask.title}</h3>
-              <span className={`text-xs px-2 py-0.5 rounded-full shrink-0 ${CATEGORY_COLORS[currentTask.actionCategory]}`}>
-                {currentTask.actionCategory}
-              </span>
-            </div>
-            <div className="flex items-center gap-3 text-xs text-slate-400">
-              {currentTask.dueDate && (
-                <span className="flex items-center gap-1">
-                  <CalendarIcon className="w-3 h-3" />
-                  {formatDateLong(parseDateISO(currentTask.dueDate))}
-                </span>
-              )}
-              <span>Estimate: {formatDuration(currentTask.hours * 60 + currentTask.minutes)}</span>
-            </div>
+          {/* Current task info (clickable to toggle Session Task Queue) */}
+          <div className="bg-white rounded-xl border border-slate-200 mb-4 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShowQueue(q => !q)}
+              aria-expanded={showQueue}
+              aria-controls="focus-session-queue"
+              className="w-full text-left p-4 hover:bg-slate-50/80 transition flex items-start justify-between gap-3 cursor-pointer"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 flex-wrap mb-2">
+                  <h3 className="text-lg font-semibold text-slate-800">{currentTask.title}</h3>
+                  <span className={`text-xs px-2 py-0.5 rounded-full shrink-0 ${CATEGORY_COLORS[currentTask.actionCategory]}`}>
+                    {currentTask.actionCategory}
+                  </span>
+                </div>
+                <div className="flex items-center flex-wrap gap-x-3 gap-y-1 text-xs text-slate-400">
+                  {currentTask.dueDate && (
+                    <span className="flex items-center gap-1">
+                      <CalendarIcon className="w-3 h-3" />
+                      {formatDateLong(parseDateISO(currentTask.dueDate))}
+                    </span>
+                  )}
+                  <span className="tabular-nums">Estimate: {formatDuration(currentTask.hours * 60 + currentTask.minutes)}</span>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500 bg-slate-100 px-2.5 py-1 rounded-lg shrink-0 mt-0.5">
+                <span className="tabular-nums">Queue ({totalTasks})</span>
+                <ChevronDown className={`w-3.5 h-3.5 text-slate-500 transition-transform duration-200 ${showQueue ? 'rotate-180' : ''}`} />
+              </div>
+            </button>
+
             {taskNotes && (
-              <p className="text-sm text-slate-500 mt-2 whitespace-pre-wrap">{taskNotes}</p>
+              <div className="px-4 pb-4 pt-0">
+                <p className="text-sm text-slate-500 whitespace-pre-wrap border-t border-slate-100 pt-3">{taskNotes}</p>
+              </div>
+            )}
+
+            {showQueue && (
+              <div
+                id="focus-session-queue"
+                className="border-t border-slate-200 bg-slate-50/70 px-4 py-3"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap mb-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-slate-600 uppercase tracking-wide">
+                      Session Task Queue
+                    </span>
+                    <span className="text-xs font-semibold text-teal-700 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded-md tabular-nums">
+                      Task {taskNumber} of {totalTasks}
+                    </span>
+                  </div>
+                  <span className="text-xs text-slate-500 tabular-nums">
+                    {completedCount} done · {skippedCount} skipped · {formatDuration(totalSessionMinutes)} total
+                  </span>
+                </div>
+                <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
+                  {session.tasks.map((task, idx) => {
+                    const isCompleted = completedIds.has(task.taskId);
+                    const isSkipped = skippedIds.has(task.taskId);
+                    const isActive = idx === session.current_task_index;
+                    const isUpNext = !isCompleted && !isSkipped && !isActive && idx === nextUpcomingIndex;
+                    const allocatedMinutes = task.hours * 60 + task.minutes;
+
+                    const statusLabel = isCompleted
+                      ? 'Completed'
+                      : isSkipped
+                        ? 'Skipped'
+                        : isActive
+                          ? 'Active'
+                          : isUpNext
+                            ? 'Up Next'
+                            : 'Queued';
+
+                    return (
+                      <div
+                        key={task.taskId}
+                        className={`flex items-center gap-2.5 px-3 py-2 rounded-lg border text-xs transition ${
+                          isActive
+                            ? 'bg-teal-50 border-teal-200 shadow-xs'
+                            : isUpNext
+                              ? 'bg-sky-50/70 border-sky-200'
+                              : isCompleted
+                                ? 'bg-white/70 border-slate-200/80'
+                                : 'bg-white border-slate-200/80'
+                        }`}
+                      >
+                        <span className={`w-4 text-right font-mono tabular-nums shrink-0 ${
+                          isActive ? 'font-bold text-teal-700' : 'text-slate-400'
+                        }`}>
+                          {idx + 1}.
+                        </span>
+
+                        <span className="shrink-0">
+                          {isCompleted ? (
+                            <CheckCircle2 className="w-4 h-4 text-green-600" />
+                          ) : isSkipped ? (
+                            <SkipForward className="w-4 h-4 text-slate-400" />
+                          ) : isActive ? (
+                            <Play className="w-3.5 h-3.5 text-teal-600 fill-teal-600" />
+                          ) : isUpNext ? (
+                            <ArrowRight className="w-3.5 h-3.5 text-sky-600" />
+                          ) : (
+                            <Clock className="w-3.5 h-3.5 text-slate-400" />
+                          )}
+                        </span>
+
+                        <span
+                          className={`flex-1 min-w-0 truncate ${
+                            isSkipped
+                              ? 'text-slate-400 line-through'
+                              : isCompleted
+                                ? 'text-slate-500'
+                                : isActive
+                                  ? 'font-semibold text-teal-900'
+                                  : isUpNext
+                                    ? 'font-medium text-slate-800'
+                                    : 'text-slate-700'
+                          }`}
+                        >
+                          {task.title}
+                        </span>
+
+                        <span className="text-slate-500 font-mono tabular-nums shrink-0">
+                          {formatDuration(allocatedMinutes)}
+                        </span>
+
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-medium shrink-0 ${
+                            isCompleted
+                              ? 'bg-green-100 text-green-700'
+                              : isSkipped
+                                ? 'bg-slate-100 text-slate-500'
+                                : isActive
+                                  ? 'bg-teal-600 text-white font-semibold'
+                                  : isUpNext
+                                    ? 'bg-sky-100 text-sky-800 font-semibold'
+                                    : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {statusLabel}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             )}
           </div>
 

@@ -139,6 +139,7 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
   const [now, setNow] = useState(Date.now());
   const [isPaused, setIsPaused] = useState(false);
   const [pausedRemainingMs, setPausedRemainingMs] = useState<number | null>(null);
+  const [pausedAt, setPausedAt] = useState<number | null>(null);
   const sessionRef = useRef<FocusSession | null>(null);
   const loadRequestIdRef = useRef(0);
   const mutationSeqRef = useRef(0);
@@ -165,29 +166,48 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
           : 0;
         const rem = saved ? saved.remainingMs : fallbackRemaining;
         pausedSinceMsRef.current = dbPausedSince;
+        setPausedAt(dbPausedSince);
         setIsPaused(true);
         setPausedRemainingMs(rem);
         return;
       }
 
       if (saved !== null) {
-        pausedSinceMsRef.current = typeof saved.pausedSinceMs === 'number' ? saved.pausedSinceMs : Date.now();
+        const restoredPausedAt = typeof saved.pausedSinceMs === 'number' ? saved.pausedSinceMs : Date.now();
+        if (typeof saved.pausedSinceMs !== 'number') {
+          writeSavedPause(s.id, s.current_task_index, saved.remainingMs, restoredPausedAt);
+        }
+        pausedSinceMsRef.current = restoredPausedAt;
+        setPausedAt(restoredPausedAt);
         setIsPaused(true);
         setPausedRemainingMs(saved.remainingMs);
         return;
       }
     }
     pausedSinceMsRef.current = null;
+    setPausedAt(null);
     setIsPaused(false);
     setPausedRemainingMs(null);
   }, []);
 
-  // Tick every second to refresh countdown display when not paused
+  // Tick every second while session is active (both running and paused) to refresh countdown and live paused duration
+  const sessionId = session?.id;
+  const sessionStatus = session?.status;
   useEffect(() => {
-    if (isPaused) return;
+    if (!sessionId || sessionStatus !== 'active') return;
+    setNow(Date.now());
     const interval = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(interval);
-  }, [isPaused]);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        setNow(Date.now());
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [sessionId, sessionStatus]);
 
   // Clean up audio & title flash if hook unmounts
   useEffect(() => {
@@ -210,6 +230,7 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
       if (requestId !== loadRequestIdRef.current) return;
       setSession(null);
       pausedSinceMsRef.current = null;
+      setPausedAt(null);
       setIsPaused(false);
       setPausedRemainingMs(null);
     }
@@ -222,6 +243,7 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
       ++loadRequestIdRef.current;
       setSession(null);
       pausedSinceMsRef.current = null;
+      setPausedAt(null);
       setIsPaused(false);
       setPausedRemainingMs(null);
       notifiedKeyRef.current = null;
@@ -373,6 +395,7 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
       notifiedKeyRef.current = null;
       halfwayKeyRef.current = null;
       pausedSinceMsRef.current = null;
+      setPausedAt(null);
       setIsPaused(false);
       setPausedRemainingMs(null);
       setExpiredTask(null);
@@ -427,6 +450,8 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
 
     const optimisticSession: FocusSession = { ...s, tasks: updatedTasks };
     sessionRef.current = optimisticSession;
+    setPausedAt(nowMs);
+    setNow(nowMs);
     setPausedRemainingMs(exactRemainingMs);
     setIsPaused(true);
     setSession(optimisticSession);
@@ -473,6 +498,7 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
 
     clearSavedPause(s.id);
     pausedSinceMsRef.current = null;
+    setPausedAt(null);
     setIsPaused(false);
     setPausedRemainingMs(null);
     setNow(nowMs);
@@ -494,6 +520,7 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
     notifiedKeyRef.current = null;
     halfwayKeyRef.current = null;
     pausedSinceMsRef.current = null;
+    setPausedAt(null);
     setIsPaused(false);
     setPausedRemainingMs(null);
     setExpiredTask(null);
@@ -587,6 +614,7 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
       notifiedKeyRef.current = null;
       halfwayKeyRef.current = null;
       pausedSinceMsRef.current = null;
+      setPausedAt(null);
       setIsPaused(false);
       setPausedRemainingMs(null);
       setExpiredTask(null);
@@ -613,6 +641,7 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
     notifiedKeyRef.current = null;
     halfwayKeyRef.current = null;
     pausedSinceMsRef.current = null;
+    setPausedAt(null);
     setIsPaused(false);
     setPausedRemainingMs(null);
     setExpiredTask(null);
@@ -677,6 +706,7 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
     clearSavedPause(s.id);
     notifiedKeyRef.current = null;
     pausedSinceMsRef.current = null;
+    setPausedAt(null);
     setIsPaused(false);
     setPausedRemainingMs(null);
     setExpiredTask(null);
@@ -700,6 +730,7 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
     notifiedKeyRef.current = null;
     halfwayKeyRef.current = null;
     pausedSinceMsRef.current = null;
+    setPausedAt(null);
     setIsPaused(false);
     setPausedRemainingMs(null);
     setExpiredTask(null);
@@ -714,6 +745,7 @@ export function useFocusSession({ profile, authLoading }: UseFocusSessionArgs) {
     remainingMs,
     isAtZero,
     isPaused,
+    pausedAt,
     now,
     expiredTask,
     completionAlertTask,

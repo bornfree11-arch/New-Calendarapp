@@ -18,6 +18,8 @@ interface AppHeaderProps {
   focusCurrentTask?: FocusSessionTask | null;
   focusRemainingMs?: number;
   focusIsPaused?: boolean;
+  focusPausedAt?: number | null;
+  focusNow?: number;
   onOpenFocus?: () => void;
   onOpenImportantContacts?: () => void;
 }
@@ -27,6 +29,8 @@ export function AppHeader({
   focusCurrentTask,
   focusRemainingMs,
   focusIsPaused,
+  focusPausedAt,
+  focusNow,
   onOpenFocus,
   onOpenImportantContacts,
 }: AppHeaderProps) {
@@ -80,9 +84,11 @@ export function AppHeader({
                 {focusCurrentTask.title}
               </span>
               {focusIsPaused && (
-                <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-semibold px-1.5 py-0.5 rounded bg-amber-200/80 text-amber-800 shrink-0 whitespace-nowrap">
+                <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-semibold px-1.5 py-0.5 rounded bg-amber-200/80 text-amber-800 shrink-0 whitespace-nowrap font-mono tabular-nums">
                   <Pause className="w-2.5 h-2.5 shrink-0" />
-                  Paused
+                  {typeof focusPausedAt === 'number' && typeof focusNow === 'number'
+                    ? `Paused · ${formatPausedDuration(Math.max(0, focusNow - focusPausedAt))}`
+                    : 'Paused'}
                 </span>
               )}
               <span
@@ -175,4 +181,13 @@ function formatCountdown(ms: number): string {
   const s = totalSeconds % 60;
   if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+function formatPausedDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const s = totalSeconds % 60;
+  if (h > 0) return `${h}h ${m.toString().padStart(2, '0')}m`;
+  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
 }
